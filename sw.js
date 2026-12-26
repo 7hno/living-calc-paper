@@ -1,7 +1,7 @@
 /**
  * 活体演算纸：Service Worker 离线缓存（HTTPS 环境下生效，支持 iPhone 添加主屏幕后断网使用）
  */
-const CACHE_NAME = 'living-scratchpad-v5';
+const CACHE_NAME = 'living-scratchpad-v6';
 const CORE_ASSETS = [
   './',
   './index.html',
@@ -12,6 +12,7 @@ const CORE_ASSETS = [
   './js/templates.js',
   './js/charts.js',
   './js/qr.js',
+  './js/pad-store.js',
   './js/app.js',
   './icons/apple-touch-icon.png',
   './icons/icon-192.png',

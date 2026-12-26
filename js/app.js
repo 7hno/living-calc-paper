@@ -1,5 +1,5 @@
 /**
- * 活体演算纸：主交互控制器（桌面独立 App + iPhone 触控 PWA 双端统一）
+ * 活体演算纸：主交互控制器（桌面三栏实时纸面 + iPhone 原生双模式操控台与本机双存）
  */
 (function () {
   'use strict';
@@ -9,10 +9,11 @@
   const T = window.LivingPadTemplates;
   const Charts = window.LivingPadCharts;
   const QR = window.LivingPadQR;
+  const Store = window.LivingPadStore;
 
   const STORAGE_KEY = 'living_scratchpad_state_v1';
 
-  // iPhone / 触屏快捷算式符号键
+  // 手机源码模式算式符号条
   const MOBILE_SYMBOLS = [
     { label: '=', insert: ' = ' },
     { label: '[..]', insert: ' [0..100, 1]' },
@@ -28,15 +29,22 @@
     { label: 'kΩ', insert: 'kΩ' },
     { label: 'μF', insert: 'μF' },
     { label: '总计', insert: '总计' },
+    { label: '换行', insert: '\n' },
   ];
 
   // ==================== 状态初始化 ====================
+  let hasInitialLocalSave = false;
   let state = loadState();
   let lastEval = null;
   let activeSliderLine = -1;
+  let pinnedWidgetLine = -1;
+  let mobileMode = 'live'; // 'live' | 'source'
   let redrawers = [];
+  let mobileRedrawers = [];
   let toastTimer = null;
+  let idbSaveTimer = null;
   let widgetsForcedHidden = false;
+  let lastMobileDocSig = '';
 
   function isMobileViewport() {
     return window.matchMedia('(max-width: 820px)').matches;
@@ -48,6 +56,7 @@
       if (raw) {
         const parsed = JSON.parse(raw);
         if (parsed && Array.isArray(parsed.pages) && parsed.pages.length > 0) {
+          hasInitialLocalSave = true;
           return {
             pages: parsed.pages,
             activeId: parsed.activeId || parsed.pages[0].id,
@@ -69,11 +78,40 @@
     };
   }
 
-  function saveState() {
+  function formatClockTime(dateObj) {
+    const d = dateObj || new Date();
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  }
+
+  function formatLocalDateTime(isoStr) {
+    const d = isoStr ? new Date(isoStr) : new Date();
+    if (Number.isNaN(d.getTime())) return String(isoStr || '').replace('T', ' ').slice(0, 16);
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  function updateSaveStatus(label) {
+    if (el.saveStatusLine) {
+      el.saveStatusLine.textContent = label || `已双保险保存至本机（${formatClockTime()}）`;
+    }
+  }
+
+  function saveState(immediateIdb) {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-    } catch (_) {
-      // 静默忽略配额限制
+    } catch (_) {}
+    updateSaveStatus(`已双保险保存至本机（${formatClockTime()}）`);
+
+    if (Store && Store.saveStateBackup) {
+      clearTimeout(idbSaveTimer);
+      if (immediateIdb) {
+        Store.saveStateBackup(state).catch(() => {});
+      } else {
+        idbSaveTimer = setTimeout(() => {
+          Store.saveStateBackup(state).catch(() => {});
+        }, 350);
+      }
     }
   }
 
@@ -91,9 +129,15 @@
     pageList: document.getElementById('page-list'),
     btnToggleSidebar: document.getElementById('btn-toggle-sidebar'),
     btnNewPage: document.getElementById('btn-new-page'),
-    btnNewPageMobile: document.getElementById('btn-new-page-mobile'),
     btnResetDemos: document.getElementById('btn-reset-demos'),
     pageTitle: document.getElementById('page-title-input'),
+
+    // 手机顶栏专属
+    mobileModeSeg: document.getElementById('mobile-mode-seg'),
+    btnSaveMobile: document.getElementById('btn-save-mobile'),
+    btnToolsMobile: document.getElementById('btn-tools-mobile'),
+
+    // 桌面顶栏专属
     btnFontDec: document.getElementById('btn-font-dec'),
     btnFontInc: document.getElementById('btn-font-inc'),
     btnCopyMd: document.getElementById('btn-copy-md'),
@@ -104,15 +148,30 @@
     btnLanQr: document.getElementById('btn-lan-qr'),
     btnHelp: document.getElementById('btn-help'),
     btnTheme: document.getElementById('btn-theme'),
+
+    // 手机交互操控页与钉选图表
+    mobilePinnedDock: document.getElementById('mobile-pinned-dock'),
+    pinnedDockTitle: document.getElementById('pinned-dock-title'),
+    btnUnpinChart: document.getElementById('btn-unpin-chart'),
+    mobilePinnedBody: document.getElementById('mobile-pinned-body'),
+    mobileLiveSheet: document.getElementById('mobile-live-sheet'),
+    mobileLiveList: document.getElementById('mobile-live-list'),
+    btnLiveAddLine: document.getElementById('btn-live-add-line'),
+    btnLiveSnap: document.getElementById('btn-live-snap'),
+
+    // 源码纸面与手机光标实时结果条
     snippetBar: document.getElementById('snippet-bar'),
     paperScroll: document.getElementById('paper-scroll'),
     editorWrap: document.getElementById('editor-wrap'),
     editorHighlight: document.getElementById('editor-highlight'),
     editor: document.getElementById('pad-editor'),
     resultsColumn: document.getElementById('results-column'),
+    cursorPreviewLabel: document.getElementById('cursor-preview-label'),
+    cursorPreviewVal: document.getElementById('cursor-preview-val'),
     mobileSymBar: document.getElementById('mobile-sym-bar'),
-    mobileTabbar: document.getElementById('mobile-tabbar'),
-    mobileWidgetCount: document.getElementById('mobile-widget-count'),
+    btnDoneEditing: document.getElementById('btn-done-editing'),
+
+    // 桌面实时视图列与底栏
     widgetsPane: document.getElementById('widgets-pane'),
     widgetsBody: document.getElementById('widgets-body'),
     widgetsEmpty: document.getElementById('widgets-empty'),
@@ -120,12 +179,20 @@
     btnCloseWidgets: document.getElementById('btn-close-widgets'),
     footerSummary: document.getElementById('footer-summary'),
     footerErrorBtn: document.getElementById('footer-error-btn'),
+
+    // 存档、导出与语法抽屉
     helpDrawer: document.getElementById('help-drawer'),
     btnCloseHelp: document.getElementById('btn-close-help'),
+    saveStatusLine: document.getElementById('save-status-line'),
+    btnSnapNow: document.getElementById('btn-snap-now'),
     btnMCopyMd: document.getElementById('btn-m-copy-md'),
     btnMExport: document.getElementById('btn-m-export'),
+    btnMExportMd: document.getElementById('btn-m-export-md'),
     btnMImport: document.getElementById('btn-m-import'),
     btnMTheme: document.getElementById('btn-m-theme'),
+    snapshotList: document.getElementById('snapshot-list'),
+
+    // 扫码弹窗与轻提示
     lanModal: document.getElementById('lan-modal'),
     btnCloseLan: document.getElementById('btn-close-lan'),
     lanQrBox: document.getElementById('lan-qr-box'),
@@ -135,14 +202,14 @@
     toast: document.getElementById('toast'),
   };
 
-  // ==================== 轻提示与复制 ====================
+  // ==================== 轻提示、复制与 iPhone 原生文件保存 ====================
   function showToast(msg) {
     el.toast.textContent = msg;
     el.toast.classList.add('is-visible');
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => {
       el.toast.classList.remove('is-visible');
-    }, 1500);
+    }, 1800);
   }
 
   function copyText(text, label) {
@@ -172,6 +239,30 @@
     document.body.removeChild(ta);
   }
 
+  async function shareOrDownloadFile(filename, contentStr, mimeType, successMsg) {
+    const blob = new Blob([contentStr], { type: mimeType || 'text/plain;charset=utf-8' });
+    // iPhone 上优先拉起原生系统分享面板（可直接点「存储到文件」存进 iCloud / 我的 iPhone）
+    if (isMobileViewport() && navigator.share && typeof File !== 'undefined') {
+      try {
+        const file = new File([blob], filename, { type: mimeType || 'text/plain' });
+        if (!navigator.canShare || navigator.canShare({ files: [file] })) {
+          await navigator.share({ files: [file], title: filename });
+          showToast(successMsg || `已保存 ${filename}`);
+          return;
+        }
+      } catch (err) {
+        if (err && err.name === 'AbortError') return;
+      }
+    }
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast(successMsg || `已导出 ${filename}`);
+  }
+
   // ==================== 主题、字号与 iOS 状态栏联动 ====================
   function applyThemeAndFont() {
     document.documentElement.setAttribute('data-theme', state.theme);
@@ -186,29 +277,104 @@
     document.documentElement.style.setProperty('--editor-lh', `${Math.round(state.fontSize * 2.05)}px`);
     el.shell.classList.toggle('sidebar-collapsed', !state.sidebarOpen);
     redrawers.forEach((fn) => fn && fn());
+    mobileRedrawers.forEach((fn) => fn && fn());
     requestAnimationFrame(syncLineHeights);
   }
 
-  // ==================== 移动端 Tab 与抽屉控制 ====================
-  function setMobileTab(tab) {
-    el.shell.setAttribute('data-mobile-tab', tab);
-    el.mobileTabbar.querySelectorAll('.mobile-tab').forEach((btn) => {
-      btn.classList.toggle('is-active', btn.getAttribute('data-tab') === tab);
-    });
-    if (tab === 'tools') {
-      el.helpDrawer.classList.add('is-open');
-    } else {
-      el.helpDrawer.classList.remove('is-open');
+  // ==================== 手机双模式切换与 visualViewport 键盘避让 ====================
+  function setMobileMode(mode) {
+    mobileMode = mode === 'source' ? 'source' : 'live';
+    el.shell.setAttribute('data-mobile-mode', mobileMode);
+    if (el.mobileModeSeg) {
+      el.mobileModeSeg.querySelectorAll('[data-mmode]').forEach((b) => {
+        b.classList.toggle('is-active', b.getAttribute('data-mmode') === mobileMode);
+      });
     }
-    if (tab === 'widgets') {
-      requestAnimationFrame(() => redrawers.forEach((fn) => fn && fn()));
-    } else if (tab === 'paper') {
-      requestAnimationFrame(syncLineHeights);
+    if (mobileMode === 'live') {
+      el.editor.blur();
+      if (lastEval) {
+        lastMobileDocSig = '';
+        renderMobileLiveSheet(lastEval, -1);
+        renderPinnedDock(lastEval);
+      }
+    } else {
+      updateCursorPreview();
+      requestAnimationFrame(syncSourceHeightOnly);
+    }
+  }
+
+  function syncVisualViewportHeight() {
+    if (!isMobileViewport()) {
+      document.documentElement.style.removeProperty('--vvh');
+      return;
+    }
+    const vv = window.visualViewport;
+    if (vv && vv.height > 120) {
+      document.documentElement.style.setProperty('--vvh', `${Math.round(vv.height)}px`);
+      window.scrollTo(0, 0);
     }
   }
 
   function closeMobileSidebar() {
     el.shell.classList.remove('mobile-sidebar-open');
+  }
+
+  // ==================== 本机快照保存与列表渲染 ====================
+  async function createManualSnapshot() {
+    saveState(true);
+    if (!Store || !Store.createSnapshot) {
+      showToast('已保存到本机');
+      return;
+    }
+    try {
+      await Store.createSnapshot(getActivePage());
+      await renderSnapshotList();
+      showToast(`已保存本机快照（${formatClockTime()}）`);
+    } catch (_) {
+      showToast('已保存当前演算页至本机');
+    }
+  }
+
+  async function renderSnapshotList() {
+    if (!el.snapshotList || !Store || !Store.listSnapshots) return;
+    const list = await Store.listSnapshots();
+    el.snapshotList.innerHTML = '';
+    if (list.length === 0) {
+      el.snapshotList.innerHTML = '<div class="snap-empty">尚未创建手动快照，点上方「立即存为快照」可随时保留版本节点。</div>';
+      return;
+    }
+    list.slice(0, 8).forEach((snap) => {
+      const row = document.createElement('div');
+      row.className = 'snap-row';
+      const timeStr = formatLocalDateTime(snap.savedAt);
+      row.innerHTML = `
+        <div class="snap-meta">
+          <div class="snap-title">${escapeHtml(snap.title || '未命名演算页')}</div>
+          <div class="snap-time">${escapeHtml(timeStr)}</div>
+        </div>
+        <div class="snap-actions">
+          <button type="button" class="widget-line-btn snap-restore">恢复</button>
+          <button type="button" class="widget-line-btn snap-del">删除</button>
+        </div>
+      `;
+      row.querySelector('.snap-restore').addEventListener('click', () => {
+        const page = getActivePage();
+        page.title = snap.title || page.title;
+        page.content = snap.content || '';
+        pinnedWidgetLine = -1;
+        saveState(true);
+        loadActivePage();
+        el.helpDrawer.classList.remove('is-open');
+        if (isMobileViewport()) setMobileMode('live');
+        showToast(`已恢复快照「${page.title}」`);
+      });
+      row.querySelector('.snap-del').addEventListener('click', async () => {
+        await Store.deleteSnapshot(snap.id);
+        renderSnapshotList();
+        showToast('已删除该条快照');
+      });
+      el.snapshotList.appendChild(row);
+    });
   }
 
   // ==================== 左侧笔记本目录 ====================
@@ -225,10 +391,11 @@
       titleBtn.addEventListener('click', () => {
         state.activeId = page.id;
         widgetsForcedHidden = false;
+        pinnedWidgetLine = -1;
         saveState();
         closeMobileSidebar();
-        if (isMobileViewport()) setMobileTab('paper');
         loadActivePage();
+        if (isMobileViewport()) setMobileMode('live');
       });
 
       const delBtn = document.createElement('button');
@@ -248,7 +415,8 @@
         if (state.activeId === page.id) {
           state.activeId = state.pages[Math.max(0, idx - 1)].id;
         }
-        saveState();
+        pinnedWidgetLine = -1;
+        saveState(true);
         loadActivePage();
       });
 
@@ -277,7 +445,6 @@
       btn.type = 'button';
       btn.className = 'sym-key';
       btn.textContent = sym.label;
-      // 阻止抢走输入框焦点，点击即刻丝滑插入
       btn.addEventListener('pointerdown', (e) => e.preventDefault());
       btn.addEventListener('click', () => insertAtCursor(sym.insert, sym.cursorBack || 0));
       el.mobileSymBar.appendChild(btn);
@@ -295,11 +462,12 @@
     ta.focus();
     ta.setSelectionRange(newPos, newPos);
     handleEditorInput(false);
+    updateCursorPreview();
   }
 
-  // ==================== 语法高亮镜像层 ====================
+  // ==================== 语法高亮镜像层（桌面端） ====================
   function escapeHtml(str) {
-    return str
+    return String(str == null ? '' : str)
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;');
@@ -355,8 +523,19 @@
     el.editorHighlight.innerHTML = chunks.join('');
   }
 
-  // ==================== 像素级行高对齐测量（直接读取真实 .hl-line 渲染高度，零漂移） ====================
+  function syncSourceHeightOnly() {
+    if (!isMobileViewport() || mobileMode !== 'source') return;
+    el.editor.style.height = 'auto';
+    const minH = Math.max(260, el.paperScroll.clientHeight - 6);
+    el.editor.style.height = `${Math.max(minH, el.editor.scrollHeight + 24)}px`;
+  }
+
+  // ==================== 像素级行高对齐测量（桌面端双栏） ====================
   function syncLineHeights() {
+    if (isMobileViewport()) {
+      syncSourceHeightOnly();
+      return;
+    }
     if (el.editor.clientWidth <= 0) return;
     const style = window.getComputedStyle(el.editor);
     const baseLH = parseFloat(style.lineHeight) || Math.round(state.fontSize * 2.05);
@@ -382,7 +561,7 @@
     el.resultsColumn.style.minHeight = `${targetH}px`;
   }
 
-  // ==================== 右侧结果与行内滑块渲染 ====================
+  // ==================== 桌面右侧结果列与滑块 ====================
   function renderResultsColumn(evalRes, preserveSliderLine) {
     const lines = evalRes.lines;
     const existingRows = el.resultsColumn.children;
@@ -504,6 +683,374 @@
     rowEl.appendChild(btn);
   }
 
+  // ==================== 手机专属「交互操控页」与同屏钉选图表 ====================
+  function buildMobileDocSignature(evalRes) {
+    return evalRes.lines.map((l) => `${l.kind}:${l.varName || ''}:${l.slider ? 's' : ''}:${l.scrubbable ? 'c' : ''}`).join('|');
+  }
+
+  function extractRowDisplayText(rawLine, lineRes) {
+    const clean = String(rawLine || '').replace(/\/\/.*$/, '').trim();
+    if (lineRes.varName) {
+      const idx = clean.search(/(:=|=|：)/);
+      const expr = idx >= 0 ? clean.slice(idx + 1).replace(/\[[^\]]+\.\.[^\]]+\]/, '').trim() : '';
+      return { name: lineRes.varName, expr };
+    }
+    return { name: clean, expr: '' };
+  }
+
+  function stepScrubConstant(lineIdx, scrubInfo, dir) {
+    const baseVal = scrubInfo.numVal;
+    const step = Math.abs(baseVal) >= 1000 ? 10 : (Math.abs(baseVal) >= 100 ? 1 : (Math.abs(baseVal) >= 10 ? 0.5 : 0.1));
+    const nextVal = Number((baseVal + dir * step).toPrecision(8));
+    const lines = el.editor.value.split(/\r?\n/);
+    if (lineIdx >= 0 && lineIdx < lines.length) {
+      lines[lineIdx] = E.updateScrubLineText(lines[lineIdx], scrubInfo, nextVal);
+      el.editor.value = lines.join('\n');
+      handleEditorInput(false);
+    }
+  }
+
+  function renderPinnedDock(evalRes) {
+    if (!el.mobilePinnedDock || !isMobileViewport() || mobileMode !== 'live') {
+      if (el.mobilePinnedDock) el.mobilePinnedDock.hidden = true;
+      return;
+    }
+    const w = evalRes && evalRes.widgets ? evalRes.widgets.find((x) => x.lineIndex === pinnedWidgetLine) : null;
+    if (!w) {
+      pinnedWidgetLine = -1;
+      el.mobilePinnedDock.hidden = true;
+      el.mobilePinnedBody.innerHTML = '';
+      return;
+    }
+    el.mobilePinnedDock.hidden = false;
+    el.pinnedDockTitle.textContent = `已钉选：${w.title || '实时视图'}`;
+    const rds = Charts.renderWidgets(el.mobilePinnedBody, [w], evalRes.fxRates, {
+      onJumpLine: jumpToLine,
+      onCopy: (txt) => copyText(txt),
+      onSweepDrag: handleSweepReverseDrag,
+    });
+    mobileRedrawers.push(...rds);
+  }
+
+  function renderMobileLiveSheet(evalRes, preserveSliderLine) {
+    if (!el.mobileLiveList || !isMobileViewport() || mobileMode !== 'live') return;
+    mobileRedrawers = [];
+
+    const widgetByLine = new Map();
+    for (const w of evalRes.widgets) widgetByLine.set(w.lineIndex, w);
+
+    const sig = buildMobileDocSignature(evalRes);
+    // 正在拖动某条滑块时，原地刷新全部数值与图表，绝不销毁正在触摸的滑块 DOM
+    if (preserveSliderLine >= 0 && sig === lastMobileDocSig && el.mobileLiveList.children.length > 0) {
+      evalRes.lines.forEach((r) => {
+        const node = el.mobileLiveList.querySelector(`[data-mline="${r.lineIndex}"]`);
+        if (!node) return;
+        if (r.kind === 'slider' && r.slider) {
+          const valEl = node.querySelector('.m-big-val');
+          if (valEl) valEl.textContent = r.formatted;
+          if (r.lineIndex !== preserveSliderLine) {
+            const rangeEl = node.querySelector('.m-range');
+            if (rangeEl) {
+              const minD = r.slider.minVal / r.slider.unitFactor;
+              const maxD = r.slider.maxVal / r.slider.unitFactor;
+              const curD = r.slider.curVal / r.slider.unitFactor;
+              rangeEl.value = String(curD);
+              const pct = maxD > minD ? Math.max(0, Math.min(100, ((curD - minD) / (maxD - minD)) * 100)) : 50;
+              rangeEl.style.setProperty('--pct', `${pct.toFixed(2)}%`);
+            }
+          }
+        } else if (r.kind === 'value') {
+          const valBtn = node.querySelector('.m-result-pill');
+          if (valBtn) valBtn.textContent = r.formatted;
+        } else if (r.kind === 'widget') {
+          const w = widgetByLine.get(r.lineIndex);
+          const slot = node.querySelector('.m-widget-slot');
+          if (w && slot) {
+            const rds = Charts.renderWidgets(slot, [w], evalRes.fxRates, {
+              onJumpLine: jumpToLine,
+              onCopy: (txt) => copyText(txt),
+              onSweepDrag: handleSweepReverseDrag,
+            });
+            mobileRedrawers.push(...rds);
+          }
+        }
+      });
+      renderPinnedDock(evalRes);
+      return;
+    }
+
+    lastMobileDocSig = sig;
+    const rawLines = el.editor.value.split(/\r?\n/);
+    const frag = document.createDocumentFragment();
+
+    evalRes.lines.forEach((r) => {
+      const raw = rawLines[r.lineIndex] || '';
+      if (r.kind === 'blank') return;
+
+      if (r.kind === 'heading') {
+        const trimmed = raw.trim();
+        const lvl = (trimmed.match(/^#+/) || ['#'])[0].length;
+        const h = document.createElement('div');
+        h.className = 'm-heading' + (lvl >= 2 ? ' is-h2' : '');
+        h.dataset.mline = String(r.lineIndex);
+        h.textContent = trimmed.replace(/^#+\s*/, '');
+        frag.appendChild(h);
+        return;
+      }
+
+      if (r.kind === 'prose' || r.kind === 'comment') {
+        const p = document.createElement('div');
+        p.className = 'm-prose';
+        p.dataset.mline = String(r.lineIndex);
+        p.textContent = raw.trim().replace(/^(\/\/|>)\s*/, '');
+        frag.appendChild(p);
+        return;
+      }
+
+      if (r.kind === 'error') {
+        const box = document.createElement('div');
+        box.className = 'm-error-row';
+        box.dataset.mline = String(r.lineIndex);
+        const msg = document.createElement('span');
+        msg.textContent = `第 ${r.lineIndex + 1} 行：${r.error}`;
+        const fixBtn = document.createElement('button');
+        fixBtn.type = 'button';
+        fixBtn.className = 'widget-line-btn';
+        fixBtn.textContent = '去修改';
+        fixBtn.addEventListener('click', () => jumpToLine(r.lineIndex));
+        box.append(msg, fixBtn);
+        frag.appendChild(box);
+        return;
+      }
+
+      if (r.kind === 'funcdef') {
+        const p = document.createElement('div');
+        p.className = 'm-prose';
+        p.dataset.mline = String(r.lineIndex);
+        p.textContent = `${raw.trim()}（${r.formatted}）`;
+        frag.appendChild(p);
+        return;
+      }
+
+      if (r.kind === 'slider' && r.slider) {
+        const sl = r.slider;
+        const minD = sl.minVal / sl.unitFactor;
+        const maxD = sl.maxVal / sl.unitFactor;
+        const curD = sl.curVal / sl.unitFactor;
+        const stepD = sl.stepVal ? sl.stepVal / sl.unitFactor : computeSmartStep(minD, maxD);
+
+        const row = document.createElement('div');
+        row.className = 'm-slider-row';
+        row.dataset.mline = String(r.lineIndex);
+
+        const top = document.createElement('div');
+        top.className = 'm-slider-top';
+
+        const labelBtn = document.createElement('button');
+        labelBtn.type = 'button';
+        labelBtn.className = 'm-value-left';
+        labelBtn.innerHTML = `<span class="m-row-label">${escapeHtml(sl.varName || `第 ${r.lineIndex + 1} 行`)}</span>`;
+        labelBtn.addEventListener('click', () => jumpToLine(r.lineIndex));
+
+        const right = document.createElement('div');
+        right.className = 'm-slider-right';
+
+        const btnDec = document.createElement('button');
+        btnDec.type = 'button';
+        btnDec.className = 'm-step-btn';
+        btnDec.textContent = '−';
+        btnDec.setAttribute('aria-label', '减小一步');
+
+        const valBtn = document.createElement('button');
+        valBtn.type = 'button';
+        valBtn.className = 'm-big-val';
+        valBtn.textContent = r.formatted;
+        valBtn.addEventListener('click', () => copyText(valBtn.textContent));
+
+        const btnInc = document.createElement('button');
+        btnInc.type = 'button';
+        btnInc.className = 'm-step-btn';
+        btnInc.textContent = '+';
+        btnInc.setAttribute('aria-label', '增大一步');
+
+        right.append(btnDec, valBtn, btnInc);
+        top.append(labelBtn, right);
+
+        const range = document.createElement('input');
+        range.type = 'range';
+        range.className = 'm-range';
+        range.min = String(minD);
+        range.max = String(maxD);
+        range.step = String(stepD);
+        range.value = String(curD);
+        range.setAttribute('aria-label', sl.varName || '参数滑块');
+        const setPct = (v) => {
+          const pct = maxD > minD ? Math.max(0, Math.min(100, ((v - minD) / (maxD - minD)) * 100)) : 50;
+          range.style.setProperty('--pct', `${pct.toFixed(2)}%`);
+        };
+        setPct(curD);
+
+        range.addEventListener('pointerdown', () => { activeSliderLine = r.lineIndex; });
+        range.addEventListener('input', () => {
+          activeSliderLine = r.lineIndex;
+          const v = parseFloat(range.value);
+          setPct(v);
+          applySliderChange(r.lineIndex, v, sl.unitSuffix);
+        });
+        const release = () => { activeSliderLine = -1; };
+        range.addEventListener('pointerup', release);
+        range.addEventListener('pointercancel', release);
+        range.addEventListener('change', release);
+
+        const stepBy = (dir) => {
+          const curNow = parseFloat(range.value);
+          const nextV = Math.max(minD, Math.min(maxD, Number((curNow + dir * stepD).toPrecision(8))));
+          range.value = String(nextV);
+          setPct(nextV);
+          activeSliderLine = r.lineIndex;
+          applySliderChange(r.lineIndex, nextV, sl.unitSuffix);
+          activeSliderLine = -1;
+        };
+        btnDec.addEventListener('click', () => stepBy(-1));
+        btnInc.addEventListener('click', () => stepBy(1));
+
+        const bounds = document.createElement('div');
+        bounds.className = 'm-slider-bounds';
+        const suffix = sl.unitSuffix || '';
+        bounds.innerHTML = `<span>${escapeHtml(U.formatNumber(minD, 3))}${escapeHtml(suffix)}</span><span>${escapeHtml(U.formatNumber(maxD, 3))}${escapeHtml(suffix)}</span>`;
+
+        row.append(top, range, bounds);
+        frag.appendChild(row);
+        return;
+      }
+
+      if (r.kind === 'widget') {
+        const w = widgetByLine.get(r.lineIndex);
+        if (!w) return;
+        const row = document.createElement('div');
+        row.className = 'm-widget-row';
+        row.dataset.mline = String(r.lineIndex);
+
+        const bar = document.createElement('div');
+        bar.className = 'm-widget-bar';
+        const lbl = document.createElement('span');
+        lbl.className = 'm-widget-label';
+        lbl.textContent = w.title || '实时图表';
+
+        const pinBtn = document.createElement('button');
+        pinBtn.type = 'button';
+        pinBtn.className = 'widget-line-btn';
+        const isPinned = pinnedWidgetLine === r.lineIndex;
+        pinBtn.textContent = isPinned ? '取消钉选' : '钉在顶部';
+        pinBtn.addEventListener('click', () => {
+          pinnedWidgetLine = pinnedWidgetLine === r.lineIndex ? -1 : r.lineIndex;
+          lastMobileDocSig = '';
+          renderMobileLiveSheet(lastEval, -1);
+          renderPinnedDock(lastEval);
+          if (pinnedWidgetLine >= 0) showToast('已钉选到顶部，滑动拖参可实时看图');
+        });
+        bar.append(lbl, pinBtn);
+
+        const slot = document.createElement('div');
+        slot.className = 'm-widget-slot';
+        row.append(bar, slot);
+        frag.appendChild(row);
+        return;
+      }
+
+      if (r.kind === 'value') {
+        const row = document.createElement('div');
+        row.className = 'm-value-row';
+        row.dataset.mline = String(r.lineIndex);
+
+        const info = extractRowDisplayText(raw, r);
+        const left = document.createElement('button');
+        left.type = 'button';
+        left.className = 'm-value-left';
+        left.innerHTML = `<span class="m-value-name">${escapeHtml(info.name)}</span>${info.expr ? `<span class="m-value-expr">${escapeHtml(info.expr)}</span>` : ''}`;
+        left.addEventListener('click', () => jumpToLine(r.lineIndex));
+
+        const right = document.createElement('div');
+        right.className = 'm-value-right';
+
+        if (r.scrubbable) {
+          const btnDec = document.createElement('button');
+          btnDec.type = 'button';
+          btnDec.className = 'm-step-btn';
+          btnDec.textContent = '−';
+          btnDec.setAttribute('aria-label', '减小数值');
+          btnDec.addEventListener('click', () => stepScrubConstant(r.lineIndex, r.scrubbable, -1));
+
+          const valBtn = document.createElement('button');
+          valBtn.type = 'button';
+          valBtn.className = 'm-result-pill';
+          valBtn.textContent = r.formatted;
+          valBtn.addEventListener('click', () => copyText(valBtn.textContent));
+
+          const btnInc = document.createElement('button');
+          btnInc.type = 'button';
+          btnInc.className = 'm-step-btn';
+          btnInc.textContent = '+';
+          btnInc.setAttribute('aria-label', '增大数值');
+          btnInc.addEventListener('click', () => stepScrubConstant(r.lineIndex, r.scrubbable, 1));
+
+          right.append(btnDec, valBtn, btnInc);
+        } else {
+          const valBtn = document.createElement('button');
+          valBtn.type = 'button';
+          valBtn.className = 'm-result-pill';
+          valBtn.textContent = r.formatted;
+          valBtn.addEventListener('click', () => copyText(valBtn.textContent));
+          right.appendChild(valBtn);
+        }
+
+        row.append(left, right);
+        frag.appendChild(row);
+      }
+    });
+
+    el.mobileLiveList.innerHTML = '';
+    el.mobileLiveList.appendChild(frag);
+
+    // 挂载完真实 DOM 后再渲染原位 Canvas 图表，确保 clientWidth 测量准确
+    evalRes.widgets.forEach((w) => {
+      const node = el.mobileLiveList.querySelector(`[data-mline="${w.lineIndex}"]`);
+      const slot = node && node.querySelector('.m-widget-slot');
+      if (slot) {
+        const rds = Charts.renderWidgets(slot, [w], evalRes.fxRates, {
+          onJumpLine: jumpToLine,
+          onCopy: (txt) => copyText(txt),
+          onSweepDrag: handleSweepReverseDrag,
+        });
+        mobileRedrawers.push(...rds);
+      }
+    });
+
+    renderPinnedDock(evalRes);
+  }
+
+  // ==================== 手机源码模式：当前光标行实时预览 ====================
+  function updateCursorPreview() {
+    if (!el.cursorPreviewLabel || !el.cursorPreviewVal || !lastEval) return;
+    const pos = el.editor.selectionStart != null ? el.editor.selectionStart : 0;
+    const before = el.editor.value.slice(0, pos);
+    const lineIdx = before.split(/\r?\n/).length - 1;
+    const r = lastEval.lines[lineIdx];
+    el.cursorPreviewLabel.textContent = `第 ${lineIdx + 1} 行`;
+    el.cursorPreviewVal.classList.remove('is-err');
+
+    if (!r || r.kind === 'blank' || r.kind === 'prose' || r.kind === 'comment') {
+      el.cursorPreviewVal.textContent = '注释或空白行';
+    } else if (r.kind === 'heading') {
+      el.cursorPreviewVal.textContent = '章节标题';
+    } else if (r.kind === 'error') {
+      el.cursorPreviewVal.textContent = r.error;
+      el.cursorPreviewVal.classList.add('is-err');
+    } else {
+      el.cursorPreviewVal.textContent = `= ${r.formatted}`;
+    }
+  }
+
   function computeSmartStep(minD, maxD) {
     const span = Math.abs(maxD - minD);
     if (span <= 0) return 1;
@@ -579,11 +1126,11 @@
       lines[lineObj.lineIndex] = E.updateScrubLineText(lines[lineObj.lineIndex], lineObj.scrubbable, newRawVal);
     }
     el.editor.value = lines.join('\n');
-    handleEditorInput(false);
+    handleEditorInput(true);
   }
 
   function jumpToLine(lineIdx) {
-    if (isMobileViewport()) setMobileTab('paper');
+    if (isMobileViewport()) setMobileMode('source');
     const lines = el.editor.value.split(/\r?\n/);
     let offset = 0;
     for (let i = 0; i < lineIdx && i < lines.length; i++) {
@@ -591,12 +1138,15 @@
     }
     el.editor.focus();
     el.editor.setSelectionRange(offset, offset + (lines[lineIdx] || '').length);
+    updateCursorPreview();
 
-    const row = el.resultsColumn.children[lineIdx];
-    if (row) {
-      row.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      row.classList.add('is-flash');
-      setTimeout(() => row.classList.remove('is-flash'), 900);
+    if (!isMobileViewport()) {
+      const row = el.resultsColumn.children[lineIdx];
+      if (row) {
+        row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        row.classList.add('is-flash');
+        setTimeout(() => row.classList.remove('is-flash'), 900);
+      }
     }
   }
 
@@ -604,7 +1154,7 @@
   function handleEditorInput(fromSlider) {
     const page = getActivePage();
     page.content = el.editor.value;
-    saveState();
+    saveState(false);
 
     const evalRes = E.evaluateDocument(page.content);
     lastEval = evalRes;
@@ -617,25 +1167,31 @@
       el.btnToggleWidgets.classList.toggle('is-active-toggle', hasWidgets);
     }
 
-    renderHighlightLayer(page.content, evalRes);
-    renderResultsColumn(evalRes, fromSlider ? activeSliderLine : -1);
-    syncLineHeights();
-    requestAnimationFrame(syncLineHeights);
+    if (!isMobileViewport()) {
+      renderHighlightLayer(page.content, evalRes);
+      renderResultsColumn(evalRes, fromSlider ? activeSliderLine : -1);
+      syncLineHeights();
+      requestAnimationFrame(syncLineHeights);
 
-    if (wCount > 0) {
-      el.mobileWidgetCount.hidden = false;
-      el.mobileWidgetCount.textContent = String(wCount);
-      el.widgetsEmpty.hidden = true;
-      redrawers = Charts.renderWidgets(el.widgetsBody, evalRes.widgets, evalRes.fxRates, {
-        onJumpLine: jumpToLine,
-        onCopy: (txt) => copyText(txt),
-        onSweepDrag: handleSweepReverseDrag,
-      });
+      if (wCount > 0) {
+        el.widgetsEmpty.hidden = true;
+        redrawers = Charts.renderWidgets(el.widgetsBody, evalRes.widgets, evalRes.fxRates, {
+          onJumpLine: jumpToLine,
+          onCopy: (txt) => copyText(txt),
+          onSweepDrag: handleSweepReverseDrag,
+        });
+      } else {
+        el.widgetsBody.innerHTML = '';
+        el.widgetsEmpty.hidden = false;
+        redrawers = [];
+      }
     } else {
-      el.mobileWidgetCount.hidden = true;
-      el.widgetsBody.innerHTML = '';
-      el.widgetsEmpty.hidden = false;
-      redrawers = [];
+      if (mobileMode === 'live') {
+        renderMobileLiveSheet(evalRes, fromSlider ? activeSliderLine : -1);
+      } else {
+        updateCursorPreview();
+        syncSourceHeightOnly();
+      }
     }
 
     const lineCount = evalRes.lines.length;
@@ -654,6 +1210,7 @@
     const page = getActivePage();
     el.pageTitle.value = page.title;
     el.editor.value = page.content;
+    lastMobileDocSig = '';
     renderPageList();
     handleEditorInput(false);
   }
@@ -716,39 +1273,49 @@
     });
     state.activeId = id;
     widgetsForcedHidden = false;
-    saveState();
+    pinnedWidgetLine = -1;
+    saveState(true);
     closeMobileSidebar();
-    if (isMobileViewport()) setMobileTab('paper');
     loadActivePage();
-    el.editor.focus();
+    if (isMobileViewport()) {
+      setMobileMode('source');
+      el.editor.focus();
+    } else {
+      el.editor.focus();
+    }
   }
 
-  function exportMarkdownAction() {
+  function exportMarkdownCopyAction() {
     if (!lastEval) return;
     const page = getActivePage();
     const md = E.exportToMarkdown(page.title, page.content, lastEval);
     copyText(md, '已复制 Markdown 演算单');
   }
 
+  function exportMarkdownFileAction() {
+    if (!lastEval) return;
+    const page = getActivePage();
+    const md = E.exportToMarkdown(page.title, page.content, lastEval);
+    const safeTitle = (page.title || '演算单').replace(/[\\/:*?"<>|]/g, '_');
+    shareOrDownloadFile(`${safeTitle}.md`, md, 'text/markdown;charset=utf-8', '已生成演算单文件');
+  }
+
   function exportJsonAction() {
-    const blob = new Blob([JSON.stringify({ version: 1, exportedAt: new Date().toISOString(), pages: state.pages }, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `活体演算纸备份_${new Date().toISOString().slice(0, 10)}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
-    showToast('已导出备份文件');
+    const payload = JSON.stringify({ version: 1, exportedAt: new Date().toISOString(), pages: state.pages }, null, 2);
+    const filename = `活体演算纸备份_${new Date().toISOString().slice(0, 10)}.json`;
+    shareOrDownloadFile(filename, payload, 'application/json', '已导出全部演算页备份');
   }
 
   function toggleThemeAction() {
     state.theme = state.theme === 'dark' ? 'light' : 'dark';
-    saveState();
+    saveState(true);
     applyThemeAndFont();
   }
 
   // ==================== 事件绑定 ====================
   el.editor.addEventListener('input', () => handleEditorInput(false));
+  el.editor.addEventListener('keyup', updateCursorPreview);
+  el.editor.addEventListener('click', updateCursorPreview);
   el.editor.addEventListener('keydown', (e) => {
     if (e.key === 'Tab') {
       e.preventDefault();
@@ -759,7 +1326,7 @@
   el.pageTitle.addEventListener('input', () => {
     const page = getActivePage();
     page.title = el.pageTitle.value.trim() || '未命名演算页';
-    saveState();
+    saveState(false);
     renderPageList();
   });
 
@@ -768,15 +1335,59 @@
       el.shell.classList.toggle('mobile-sidebar-open');
     } else {
       state.sidebarOpen = !state.sidebarOpen;
-      saveState();
+      saveState(false);
       applyThemeAndFont();
     }
   });
   el.sidebarBackdrop.addEventListener('click', closeMobileSidebar);
   el.btnCloseSidebarMobile.addEventListener('click', closeMobileSidebar);
 
+  // 手机顶栏模式开关与快捷保存/工具抽屉
+  if (el.mobileModeSeg) {
+    el.mobileModeSeg.querySelectorAll('[data-mmode]').forEach((btn) => {
+      btn.addEventListener('click', () => setMobileMode(btn.getAttribute('data-mmode')));
+    });
+  }
+  if (el.btnSaveMobile) el.btnSaveMobile.addEventListener('click', createManualSnapshot);
+  if (el.btnLiveSnap) el.btnLiveSnap.addEventListener('click', createManualSnapshot);
+  if (el.btnSnapNow) el.btnSnapNow.addEventListener('click', createManualSnapshot);
+  if (el.btnToolsMobile) {
+    el.btnToolsMobile.addEventListener('click', () => {
+      el.helpDrawer.classList.toggle('is-open');
+      if (el.helpDrawer.classList.contains('is-open')) renderSnapshotList();
+    });
+  }
+  if (el.btnUnpinChart) {
+    el.btnUnpinChart.addEventListener('click', () => {
+      pinnedWidgetLine = -1;
+      lastMobileDocSig = '';
+      if (lastEval) {
+        renderMobileLiveSheet(lastEval, -1);
+        renderPinnedDock(lastEval);
+      }
+    });
+  }
+  if (el.btnLiveAddLine) {
+    el.btnLiveAddLine.addEventListener('click', () => {
+      setMobileMode('source');
+      if (el.editor.value && !el.editor.value.endsWith('\n')) {
+        el.editor.value += '\n';
+      }
+      const end = el.editor.value.length;
+      el.editor.focus();
+      el.editor.setSelectionRange(end, end);
+      handleEditorInput(false);
+      updateCursorPreview();
+    });
+  }
+  if (el.btnDoneEditing) {
+    el.btnDoneEditing.addEventListener('click', () => {
+      el.editor.blur();
+      setMobileMode('live');
+    });
+  }
+
   el.btnNewPage.addEventListener('click', createNewPage);
-  el.btnNewPageMobile.addEventListener('click', createNewPage);
 
   el.btnResetDemos.addEventListener('click', () => {
     if (!window.confirm('恢复 5 篇内置示范页？你的自建演算页会被保留，仅重置同名示例页。')) return;
@@ -787,7 +1398,8 @@
     }
     state.activeId = T.DEFAULT_PAGES[0].id;
     widgetsForcedHidden = false;
-    saveState();
+    pinnedWidgetLine = -1;
+    saveState(true);
     closeMobileSidebar();
     loadActivePage();
     showToast('已恢复内置示范页');
@@ -795,19 +1407,20 @@
 
   el.btnFontDec.addEventListener('click', () => {
     state.fontSize = Math.max(12, state.fontSize - 1);
-    saveState();
+    saveState(false);
     applyThemeAndFont();
   });
   el.btnFontInc.addEventListener('click', () => {
     state.fontSize = Math.min(20, state.fontSize + 1);
-    saveState();
+    saveState(false);
     applyThemeAndFont();
   });
 
   el.btnTheme.addEventListener('click', toggleThemeAction);
   el.btnMTheme.addEventListener('click', toggleThemeAction);
-  el.btnCopyMd.addEventListener('click', exportMarkdownAction);
-  el.btnMCopyMd.addEventListener('click', exportMarkdownAction);
+  el.btnCopyMd.addEventListener('click', exportMarkdownCopyAction);
+  el.btnMCopyMd.addEventListener('click', exportMarkdownCopyAction);
+  if (el.btnMExportMd) el.btnMExportMd.addEventListener('click', exportMarkdownFileAction);
   el.btnExportJson.addEventListener('click', exportJsonAction);
   el.btnMExport.addEventListener('click', exportJsonAction);
 
@@ -823,9 +1436,11 @@
         if (!data || !Array.isArray(data.pages) || data.pages.length === 0) throw new Error('文件格式无效');
         state.pages = data.pages;
         state.activeId = data.pages[0].id;
-        saveState();
+        pinnedWidgetLine = -1;
+        saveState(true);
         loadActivePage();
-        showToast(`已导入 ${data.pages.length} 页演算纸`);
+        el.helpDrawer.classList.remove('is-open');
+        showToast(`已导入 ${data.pages.length} 页演算纸并同步双存`);
       } catch (err) {
         showToast(`导入失败：${err.message}`);
       }
@@ -834,12 +1449,12 @@
     reader.readAsText(file, 'utf-8');
   });
 
-  el.btnHelp.addEventListener('click', () => el.helpDrawer.classList.toggle('is-open'));
+  el.btnHelp.addEventListener('click', () => {
+    el.helpDrawer.classList.toggle('is-open');
+    if (el.helpDrawer.classList.contains('is-open')) renderSnapshotList();
+  });
   el.btnCloseHelp.addEventListener('click', () => {
     el.helpDrawer.classList.remove('is-open');
-    if (isMobileViewport() && el.shell.getAttribute('data-mobile-tab') === 'tools') {
-      setMobileTab('paper');
-    }
   });
 
   el.btnCloseWidgets.addEventListener('click', () => {
@@ -867,14 +1482,6 @@
     if (firstErr) jumpToLine(firstErr.lineIndex);
   });
 
-  // 底部移动端 Tab 切换
-  el.mobileTabbar.querySelectorAll('.mobile-tab').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const tab = btn.getAttribute('data-tab');
-      if (tab) setMobileTab(tab);
-    });
-  });
-
   // 手机直连弹窗事件
   el.btnLanQr.addEventListener('click', openLanModal);
   el.btnCloseLan.addEventListener('click', () => { el.lanModal.hidden = true; });
@@ -891,36 +1498,75 @@
     btn.addEventListener('click', () => {
       const code = btn.getAttribute('data-insert-example');
       if (code) {
-        if (isMobileViewport()) setMobileTab('paper');
+        el.helpDrawer.classList.remove('is-open');
         insertAtCursor(`\n${code}\n`);
-        showToast('已插入到当前行');
+        if (isMobileViewport()) {
+          setMobileMode('live');
+          showToast('已插入到当前演算页，可直接在交互页拖动');
+        } else {
+          showToast('已插入到当前行');
+        }
       }
     });
   });
 
-  // 窗口变化与编辑区宽度变化（侧栏/视图列展开收起过渡）自动重对齐
+  // 窗口变化、视口跨断点切换与编辑区宽度变化自动重同步
   let resizeRaf = 0;
+  let lastWasMobile = isMobileViewport();
   function scheduleLayoutSync() {
     cancelAnimationFrame(resizeRaf);
     resizeRaf = requestAnimationFrame(() => {
+      syncVisualViewportHeight();
+      const nowMobile = isMobileViewport();
+      if (nowMobile !== lastWasMobile) {
+        lastWasMobile = nowMobile;
+        lastMobileDocSig = '';
+        handleEditorInput(false);
+        return;
+      }
       syncLineHeights();
       redrawers.forEach((fn) => fn && fn());
+      mobileRedrawers.forEach((fn) => fn && fn());
     });
   }
   window.addEventListener('resize', scheduleLayoutSync);
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', syncVisualViewportHeight);
+    window.visualViewport.addEventListener('scroll', syncVisualViewportHeight);
+  }
   if (typeof ResizeObserver !== 'undefined') {
     const ro = new ResizeObserver(scheduleLayoutSync);
     ro.observe(el.editor);
   }
 
-  // 注册 Service Worker（仅在 HTTPS 或 localhost 环境下静默启用离线缓存）
+  // 注册 Service Worker（HTTPS 或 localhost 下启用离线缓存）
   if ('serviceWorker' in navigator && (window.location.protocol === 'https:' || window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost')) {
     navigator.serviceWorker.register('./sw.js').catch(() => {});
   }
 
-  // 启动初始化
+  // 启动初始化：先渲染，若 localStorage 为空则自动尝试从 IndexedDB 恢复双保险存档
   renderSnippetBar();
   renderMobileSymbolBar();
+  syncVisualViewportHeight();
   applyThemeAndFont();
   loadActivePage();
+  renderSnapshotList();
+
+  if (!hasInitialLocalSave && Store && Store.loadStateBackup) {
+    Store.loadStateBackup().then((backup) => {
+      if (backup && Array.isArray(backup.pages) && backup.pages.length > 0) {
+        state = {
+          pages: backup.pages,
+          activeId: backup.activeId || backup.pages[0].id,
+          theme: backup.theme === 'dark' ? 'dark' : 'light',
+          fontSize: backup.fontSize || 15,
+          sidebarOpen: backup.sidebarOpen !== false,
+        };
+        try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (_) {}
+        applyThemeAndFont();
+        loadActivePage();
+        showToast('已从本机 IndexedDB 自动恢复存档');
+      }
+    }).catch(() => {});
+  }
 })();
