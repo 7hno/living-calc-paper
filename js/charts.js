@@ -383,29 +383,30 @@
       ctx.textAlign = 'right';
       ctx.fillText(fmtAxisTick(xMax, widget.xDim, widget.xDisplayUnit, fxRates), pad.l + plotW, pad.t + plotH + 6);
 
-      // 曲线下方淡面积填充
-      ctx.beginPath();
-      let firstPx = null;
-      let lastPx = null;
-      for (const p of widget.pts) {
-        if (p.y === null || !Number.isFinite(p.y)) continue;
-        const px = toX(p.x);
-        const py = toY(p.y);
-        if (firstPx === null) {
-          firstPx = px;
-          ctx.moveTo(px, pad.t + plotH);
-          ctx.lineTo(px, py);
-        } else {
-          ctx.lineTo(px, py);
+      // 曲线下方淡面积填充（按连续有效段分别闭合，避免跨断点错误填充）
+      ctx.fillStyle = C.fillArea;
+      let seg = [];
+      const flushFillSeg = () => {
+        if (seg.length < 2) {
+          seg = [];
+          return;
         }
-        lastPx = px;
-      }
-      if (firstPx !== null && lastPx !== null) {
-        ctx.lineTo(lastPx, pad.t + plotH);
+        ctx.beginPath();
+        ctx.moveTo(seg[0].px, pad.t + plotH);
+        for (const pt of seg) ctx.lineTo(pt.px, pt.py);
+        ctx.lineTo(seg[seg.length - 1].px, pad.t + plotH);
         ctx.closePath();
-        ctx.fillStyle = C.fillArea;
         ctx.fill();
+        seg = [];
+      };
+      for (const p of widget.pts) {
+        if (p.y === null || !Number.isFinite(p.y)) {
+          flushFillSeg();
+          continue;
+        }
+        seg.push({ px: toX(p.x), py: toY(p.y) });
       }
+      flushFillSeg();
 
       // 主敏感度曲线
       ctx.strokeStyle = C.accent;

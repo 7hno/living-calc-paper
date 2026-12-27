@@ -196,4 +196,119 @@ test('9. 错误边界与纯自然语言笔记行静默跳过', () => {
   assert.ok(res.lines[3].error.includes('除数不能为零'));
 });
 
-console.log(`=== 完成：${passed}/9 项测试通过 ===`);
+test('10. 统一试算回归：sweep 与整篇重算逐点对齐（小节总计 / prev / 除零断点）', () => {
+  // 10a. 月度开销模板：sweep(月结余, 咖啡与零食) 必须随咖啡预算同步变化，与直接改原文完全一致
+  const budgetSweepDoc = T.DEFAULT_PAGES[0].content.replace('sweep(三年本息, 月收入)', 'sweep(月结余, 咖啡与零食)');
+  const budgetRes = E.evaluateDocument(budgetSweepDoc);
+  assert.equal(budgetRes.errorCount, 0);
+  const sweepW = budgetRes.widgets.find((w) => w.type === 'sweep');
+  assert.ok(sweepW, '应生成 sweep 图表');
+
+  for (const coffeeVal of [0, 400, 800]) {
+    const manualDoc = budgetSweepDoc.replace('咖啡与零食 = 280元 [0元..800元, 20元]', `咖啡与零食 = ${coffeeVal}元 [0元..800元, 20元]`);
+    const manualRes = E.evaluateDocument(manualDoc);
+    const expectedBalance = manualRes.vars.get('月结余').value;
+    const pt = sweepW.pts.find((p) => Math.abs(p.x - coffeeVal) < 1e-6);
+    assert.ok(pt && pt.y !== null, `采样点 咖啡=${coffeeVal} 应存在`);
+    assert.ok(Math.abs(pt.y - expectedBalance) < 1e-6, `咖啡=${coffeeVal} 期望 ${expectedBalance}，实际 ${pt.y}`);
+  }
+
+  // 10b. 除零断点：甲 = 0 时 sweep 必须断开为 null，绝不能残留旧值 1
+  const divDoc = `
+    甲 = 1 [-1..1, 1]
+    乙 = 1 / 甲
+    sweep(乙, 甲)
+  `;
+  const divRes = E.evaluateDocument(divDoc);
+  assert.equal(divRes.errorCount, 0);
+  const divW = divRes.widgets.find((w) => w.type === 'sweep');
+  const zeroPt = divW.pts.find((p) => Math.abs(p.x) < 1e-9);
+  assert.ok(zeroPt, '应在 x=0 处采样');
+  assert.equal(zeroPt.y, null, '甲=0 处除零必须断开为 null');
+
+  // 10c. prev 链式引用：sweep 与整篇重算逐点一致
+  const prevDoc = `
+    基础 = 10 [0..20, 1]
+    prev * 2
+    结果 = prev + 5
+    sweep(结果, 基础)
+  `;
+  const prevRes = E.evaluateDocument(prevDoc);
+  assert.equal(prevRes.errorCount, 0);
+  const prevW = prevRes.widgets.find((w) => w.type === 'sweep');
+  const p0 = prevW.pts.find((p) => Math.abs(p.x - 0) < 1e-6);
+  const p20 = prevW.pts.find((p) => Math.abs(p.x - 20) < 1e-6);
+  assert.ok(Math.abs(p0.y - 5) < 1e-6);
+  assert.ok(Math.abs(p20.y - 45) < 1e-6);
+});
+
+test('11. 数值边界回归：solve 拒绝奇点误判、相切诚实提示，plot 在渐近线处断开', () => {
+  const poleRes = E.evaluateDocument('r = solve(1 / (x - 0.123), 0, 1)');
+  assert.equal(poleRes.errorCount, 1);
+  assert.equal(poleRes.lines[0].kind, 'error');
+  assert.ok(poleRes.lines[0].error.includes('断点或奇点'));
+
+  // 含奇点又含真根的区间：应跳过奇点找到真根（1/(x-0.2) - 2 = 0 => x = 0.7）
+  const mixedRes = E.evaluateDocument('r = solve(1 / (x - 0.2) - 2, 0, 1)');
+  assert.equal(mixedRes.errorCount, 0);
+  assert.ok(Math.abs(mixedRes.vars.get('r').value - 0.7) < 1e-6);
+
+  // 相切零点：保持诚实提示（未发现变号实根）
+  const tangentRes = E.evaluateDocument('r = solve((x - 0.123)^2, 0, 1)');
+  assert.equal(tangentRes.errorCount, 1);
+  assert.ok(tangentRes.lines[0].error.includes('未发现变号实根'));
+
+  // plot(1/(x-0.123), 0..1) 必须在 x=0.123 左右插入 null 断点，避免假穿越连线
+  const plotRes = E.evaluateDocument('plot(1 / (x - 0.123), 0..1)');
+  assert.equal(plotRes.errorCount, 0);
+  const pts = plotRes.widgets[0].series[0].pts;
+  const breakIdx = pts.findIndex((p) => p.y === null && p.x > 0.11 && p.x < 0.14);
+  assert.ok(breakIdx > 0, '垂直渐近线处应插入 null 断点');
+});
+
+test('12. A/B 锁定对照核心：参数改动产出精确带量纲差值，公式或行结构变化触发重锁提示', () => {
+  const baseText = T.DEFAULT_PAGES[0].content;
+  const baseEval = E.evaluateDocument(baseText);
+
+  // 仅调大咖啡预算 280 -> 480：结构指纹一致，准确输出变化项差值
+  const modText = baseText.replace('咖啡与零食 = 280元 [0元..800元, 20元]', '咖啡与零食 = 480元 [0元..800元, 20元]');
+  const modEval = E.evaluateDocument(modText);
+  const diff = E.computeAbDiff(baseText, baseEval, modText, modEval);
+  assert.equal(diff.status, 'active');
+  assert.ok(diff.changedCount >= 4, '咖啡/月总支出/月结余/储蓄率/三年本息均应检测到变化');
+
+  const rentLineIdx = baseEval.lines.findIndex((l) => l.varName === '房租');
+  assert.equal(diff.deltas.has(rentLineIdx), false, '未变化行不应输出差值');
+
+  const balanceLineIdx = baseEval.lines.findIndex((l) => l.varName === '月结余');
+  const balanceDelta = diff.deltas.get(balanceLineIdx);
+  assert.ok(balanceDelta, '月结余应有差值');
+  assert.equal(balanceDelta.direction, 'down');
+  assert.ok(Math.abs(balanceDelta.rawDelta - (-200)) < 1e-6);
+  assert.equal(balanceDelta.deltaStr, '-¥ 200');
+  assert.equal(balanceDelta.pctText, '(-6.4%)');
+
+  // RC 电路模板：调整 R 10kΩ -> 20kΩ，截止频率应正确输出跨量级差值与 -50%
+  const rcBase = T.DEFAULT_PAGES[1].content;
+  const rcMod = rcBase.replace('R = 10kΩ [1kΩ..100kΩ, 1kΩ]', 'R = 20kΩ [1kΩ..100kΩ, 1kΩ]');
+  const rcBaseEval = E.evaluateDocument(rcBase);
+  const rcDiff = E.computeAbDiff(rcBase, rcBaseEval, rcMod, E.evaluateDocument(rcMod));
+  assert.equal(rcDiff.status, 'active');
+  const fcIdx = rcBaseEval.lines.findIndex((l) => l.varName === '截止频率');
+  const fcDelta = rcDiff.deltas.get(fcIdx);
+  assert.ok(fcDelta && fcDelta.deltaStr.includes('Hz') && fcDelta.pctText === '(-50%)');
+
+  // 改动公式表达式 -> 必须判定为 stale，绝不按行号错配
+  const formulaChanged = baseText.replace('月结余 = 月收入 - 月总支出', '月结余 = 月收入 - 月总支出 * 0.9');
+  const fcEval = E.evaluateDocument(formulaChanged);
+  const staleDiff = E.computeAbDiff(baseText, baseEval, formulaChanged, fcEval);
+  assert.equal(staleDiff.status, 'stale');
+
+  // 插入新行 -> 必须判定为 stale
+  const lineInserted = '\n' + baseText;
+  const liEval = E.evaluateDocument(lineInserted);
+  const staleInsert = E.computeAbDiff(baseText, baseEval, lineInserted, liEval);
+  assert.equal(staleInsert.status, 'stale');
+});
+
+console.log(`=== 完成：${passed}/12 项测试通过 ===`);

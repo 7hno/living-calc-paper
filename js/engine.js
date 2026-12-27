@@ -709,6 +709,7 @@
 
     // ===== 活体图形指令（延迟求值） =====
     if (lo === 'plot') {
+      if (env.skipWidgets) return makeText('');
       if (args.length < 1) throw new Error('plot 至少需要 1 个表达式，如 plot(sin(x), 0..6.28)');
       let rangeLo = -10;
       let rangeHi = 10;
@@ -726,27 +727,69 @@
 
       const N = 220;
       const series = exprNodes.map((exprAst, idx) => {
-        const pts = [];
+        const rawPts = [];
         let minY = Infinity;
         let maxY = -Infinity;
         let minX = rangeLo;
         let maxX = rangeLo;
+        const evalPlotY = (xv) => {
+          try {
+            const q = evalWithLocal(exprAst, env, 'x', makeQty(xv, U.ZERO_DIM));
+            const y = q.value;
+            return (Number.isFinite(y) && Math.abs(y) < 1e12) ? y : null;
+          } catch (_) {
+            return null;
+          }
+        };
         for (let i = 0; i <= N; i++) {
           const x = rangeLo + (rangeHi - rangeLo) * (i / N);
-          try {
-            const q = evalWithLocal(exprAst, env, 'x', makeQty(x, U.ZERO_DIM));
-            const y = q.value;
-            if (Number.isFinite(y) && Math.abs(y) < 1e12) {
-              pts.push({ x, y });
-              if (y < minY) { minY = y; minX = x; }
-              if (y > maxY) { maxY = y; maxX = x; }
-            } else {
-              pts.push({ x, y: null });
-            }
-          } catch (_) {
-            pts.push({ x, y: null });
+          const y = evalPlotY(x);
+          if (y !== null) {
+            rawPts.push({ x, y });
+            if (y < minY) { minY = y; minX = x; }
+            if (y > maxY) { maxY = y; maxX = x; }
+          } else {
+            rawPts.push({ x, y: null });
           }
         }
+
+        // 检测垂直渐近线或断点跳变，插入 null 断开连线，避免跨奇点画出伪穿越线段
+        const diffs = [];
+        for (let i = 1; i < rawPts.length; i++) {
+          if (rawPts[i - 1].y !== null && rawPts[i].y !== null) {
+            diffs.push(Math.abs(rawPts[i].y - rawPts[i - 1].y));
+          }
+        }
+        diffs.sort((a, b) => a - b);
+        const medDiff = diffs.length > 0 ? diffs[Math.floor(diffs.length * 0.5)] : 0;
+        const jumpThresh = Math.max(1e-6, medDiff * 25);
+
+        const pts = [];
+        for (let i = 0; i < rawPts.length; i++) {
+          if (i > 0 && rawPts[i - 1].y !== null && rawPts[i].y !== null) {
+            const p1 = rawPts[i - 1];
+            const p2 = rawPts[i];
+            const dy = Math.abs(p2.y - p1.y);
+            if (dy > jumpThresh) {
+              const loVal = Math.min(p1.y, p2.y);
+              const hiVal = Math.max(p1.y, p2.y);
+              const margin = dy * 0.1;
+              let broken = false;
+              for (const frac of [0.25, 0.5, 0.75]) {
+                const probeY = evalPlotY(p1.x + (p2.x - p1.x) * frac);
+                if (probeY === null || probeY < loVal - margin || probeY > hiVal + margin) {
+                  broken = true;
+                  break;
+                }
+              }
+              if (broken) {
+                pts.push({ x: (p1.x + p2.x) * 0.5, y: null });
+              }
+            }
+          }
+          pts.push(rawPts[i]);
+        }
+
         return { label: `y${idx + 1}(x)`, pts, minY, maxY, minX, maxX };
       });
 
@@ -767,6 +810,7 @@
 
     // 参数敏感度扫描 sweep(目标变量, 扫描变量, [可选范围 min..max])
     if (lo === 'sweep') {
+      if (env.skipWidgets) return makeText('');
       if (args.length < 2) throw new Error('用法: sweep(目标表达式, 自变量名, 最小值..最大值)');
       const targetAst = args[0];
       const varArg = args[1];
@@ -791,25 +835,70 @@
       const curXVal = curXQty ? curXQty.value : (loQty.value + hiQty.value) / 2;
 
       const N = 120;
-      const pts = [];
+      const rawPts = [];
       let ySampleQty = null;
       let curYVal = null;
 
+      const evalSweepAt = (xv) => {
+        const xq = makeQty(xv, loQty.dim, {
+          displayUnit: loQty.displayUnit,
+          isPercent: loQty.isPercent,
+        });
+        return env.replayForSweep(scanVar, xq, targetAst, env.lineIndex);
+      };
+
       for (let i = 0; i <= N; i++) {
         const xv = loQty.value + (hiQty.value - loQty.value) * (i / N);
-        const xq = makeQty(xv, loQty.dim, { displayUnit: loQty.displayUnit });
-        const resQ = env.replayForSweep(scanVar, xq, targetAst);
-        if (resQ && Number.isFinite(resQ.value)) {
+        const resQ = evalSweepAt(xv);
+        if (resQ && resQ.kind === 'qty' && Number.isFinite(resQ.value) && Math.abs(resQ.value) < 1e12) {
           if (!ySampleQty) ySampleQty = resQ;
-          pts.push({ x: xv, y: resQ.value });
+          rawPts.push({ x: xv, y: resQ.value });
         } else {
-          pts.push({ x: xv, y: null });
+          rawPts.push({ x: xv, y: null });
         }
       }
 
+      // 检测扫描曲线在采样格点间的非网格奇点/断点，插入 null 断开
+      const sDiffs = [];
+      for (let i = 1; i < rawPts.length; i++) {
+        if (rawPts[i - 1].y !== null && rawPts[i].y !== null) {
+          sDiffs.push(Math.abs(rawPts[i].y - rawPts[i - 1].y));
+        }
+      }
+      sDiffs.sort((a, b) => a - b);
+      const sMedDiff = sDiffs.length > 0 ? sDiffs[Math.floor(sDiffs.length * 0.5)] : 0;
+      const sJumpThresh = Math.max(1e-6, sMedDiff * 25);
+
+      const pts = [];
+      for (let i = 0; i < rawPts.length; i++) {
+        if (i > 0 && rawPts[i - 1].y !== null && rawPts[i].y !== null) {
+          const p1 = rawPts[i - 1];
+          const p2 = rawPts[i];
+          const dy = Math.abs(p2.y - p1.y);
+          if (dy > sJumpThresh) {
+            const loVal = Math.min(p1.y, p2.y);
+            const hiVal = Math.max(p1.y, p2.y);
+            const margin = dy * 0.1;
+            let broken = false;
+            for (const frac of [0.25, 0.5, 0.75]) {
+              const probeQ = evalSweepAt(p1.x + (p2.x - p1.x) * frac);
+              const py = probeQ && probeQ.kind === 'qty' && Number.isFinite(probeQ.value) ? probeQ.value : null;
+              if (py === null || py < loVal - margin || py > hiVal + margin) {
+                broken = true;
+                break;
+              }
+            }
+            if (broken) {
+              pts.push({ x: (p1.x + p2.x) * 0.5, y: null });
+            }
+          }
+        }
+        pts.push(rawPts[i]);
+      }
+
       // 计算当前点
-      const curRes = env.replayForSweep(scanVar, makeQty(curXVal, loQty.dim, { displayUnit: loQty.displayUnit }), targetAst);
-      if (curRes && Number.isFinite(curRes.value)) {
+      const curRes = evalSweepAt(curXVal);
+      if (curRes && curRes.kind === 'qty' && Number.isFinite(curRes.value)) {
         curYVal = curRes.value;
         ySampleQty = curRes;
       }
@@ -833,6 +922,7 @@
 
     // 占比条形对比图 bar(变量1, 变量2, ...)
     if (lo === 'bar') {
+      if (env.skipWidgets) return makeText('');
       if (args.length < 2) throw new Error('bar 至少需要 2 个项目，如 bar(房租, 伙食, 交通)');
       const items = args.map((a) => {
         const q = evalAst(a, env);
@@ -856,6 +946,7 @@
 
     // 音乐 BPM 节拍与 LFO 延时速查表
     if (lo === 'bpm_table' || lo === 'bpmtable') {
+      if (env.skipWidgets) return makeText('');
       if (args.length < 1) throw new Error('用法: bpm_table(128)');
       const bpm = evalAst(args[0], env).value;
       if (bpm <= 0 || bpm > 600) throw new Error('BPM 应在 1 ~ 600 之间');
@@ -918,38 +1009,94 @@
 
     if (lo === 'solve') {
       if (args.length !== 3) throw new Error('用法: solve(含x表达式, 下限, 上限)');
-      let a = evalAst(args[1], env).value;
-      let b = evalAst(args[2], env).value;
-      const f = (x) => evalWithLocal(args[0], env, 'x', makeQty(x, U.ZERO_DIM)).value;
-      let fa = f(a);
-      let fb = f(b);
-      if (Math.abs(fa) < 1e-12) return makeQty(a, U.ZERO_DIM);
-      if (Math.abs(fb) < 1e-12) return makeQty(b, U.ZERO_DIM);
-      if (fa * fb > 0) {
-        // 先在区间内粗扫 100 步寻找变号子区间
-        let found = false;
-        const steps = 100;
-        let px = a;
-        let pf = fa;
-        for (let i = 1; i <= steps; i++) {
-          const cx = a + (b - a) * (i / steps);
-          const cf = f(cx);
-          if (pf * cf <= 0) {
-            a = px; fa = pf; b = cx; fb = cf;
-            found = true;
-            break;
-          }
-          px = cx; pf = cf;
+      const a0 = evalAst(args[1], env).value;
+      const b0 = evalAst(args[2], env).value;
+      if (!Number.isFinite(a0) || !Number.isFinite(b0) || a0 === b0) {
+        throw new Error('solve 求根区间无效');
+      }
+      const loBound = Math.min(a0, b0);
+      const hiBound = Math.max(a0, b0);
+      const safeF = (x) => {
+        try {
+          const v = evalWithLocal(args[0], env, 'x', makeQty(x, U.ZERO_DIM)).value;
+          return Number.isFinite(v) ? v : NaN;
+        } catch (_) {
+          return NaN;
         }
-        if (!found) throw new Error('区间内未发现变号实根');
+      };
+
+      const fa0 = safeF(loBound);
+      const fb0 = safeF(hiBound);
+      if (Number.isFinite(fa0) && Math.abs(fa0) < 1e-12) return makeQty(loBound, U.ZERO_DIM);
+      if (Number.isFinite(fb0) && Math.abs(fb0) < 1e-12) return makeQty(hiBound, U.ZERO_DIM);
+
+      // 始终分段扫描全部变号子区间，并做连续实根残差校验，避免把极点/垂直渐近线误报成零点
+      const steps = 120;
+      let rejectedDiscontinuity = false;
+      let px = loBound;
+      let pf = fa0;
+
+      for (let i = 1; i <= steps; i++) {
+        const cx = loBound + (hiBound - loBound) * (i / steps);
+        const cf = safeF(cx);
+        if (Number.isFinite(cf) && Math.abs(cf) < 1e-12) {
+          return makeQty(cx, U.ZERO_DIM);
+        }
+        if (Number.isFinite(pf) && Number.isFinite(cf) && pf * cf < 0) {
+          let a = px;
+          let fa = pf;
+          let b = cx;
+          let fb = cf;
+          const initScale = Math.max(1, Math.abs(pf), Math.abs(cf));
+          let hitInvalid = false;
+
+          for (let iter = 0; iter < 80; iter++) {
+            const m = 0.5 * (a + b);
+            const fm = safeF(m);
+            if (!Number.isFinite(fm)) {
+              hitInvalid = true;
+              break;
+            }
+            if (Math.abs(fm) < 1e-12) {
+              return makeQty(m, U.ZERO_DIM);
+            }
+            if (fa * fm <= 0) {
+              b = m;
+              fb = fm;
+            } else {
+              a = m;
+              fa = fm;
+            }
+            if (Math.abs(b - a) <= Math.max(1e-13, Math.abs(m) * 1e-13)) {
+              break;
+            }
+          }
+
+          if (!hitInvalid) {
+            const m = 0.5 * (a + b);
+            const fm = safeF(m);
+            const continuousResidualOk =
+              Number.isFinite(fm) &&
+              Number.isFinite(fa) &&
+              Number.isFinite(fb) &&
+              Math.abs(fm) <= 1e-6 * initScale &&
+              Math.abs(fm) <= 1e-4 &&
+              Math.abs(fa) <= 0.05 * initScale &&
+              Math.abs(fb) <= 0.05 * initScale;
+            if (continuousResidualOk) {
+              return makeQty(m, U.ZERO_DIM);
+            }
+          }
+          rejectedDiscontinuity = true;
+        }
+        px = cx;
+        pf = cf;
       }
-      for (let i = 0; i < 64; i++) {
-        const m = 0.5 * (a + b);
-        const fm = f(m);
-        if (Math.abs(fm) < 1e-12 || Math.abs(b - a) < 1e-12) return makeQty(m, U.ZERO_DIM);
-        if (fa * fm <= 0) { b = m; fb = fm; } else { a = m; fa = fm; }
+
+      if (rejectedDiscontinuity) {
+        throw new Error('区间内未发现连续实根（存在断点或奇点）');
       }
-      return makeQty(0.5 * (a + b), U.ZERO_DIM);
+      throw new Error('区间内未发现变号实根');
     }
 
     // ===== 用户自定义函数调用 f(arg) =====
@@ -1134,62 +1281,66 @@
   }
 
   /**
-   * 评估整篇文档，返回每行求值结果、变量表、滑块元数据与活体图形清单
+   * 评估整篇文档，返回每行求值结果、变量表、滑块元数据与活体图形清单。
+   * 支持 options（overrides / skipWidgets / stopBeforeLine），让普通求值、sweep 扫描与后续反推共用同一套按文档顺序求值核心。
    */
-  function evaluateDocument(text) {
-    const rawLines = String(text || '').split(/\r?\n/);
+  function evaluateDocument(textOrLines, options) {
+    const opts = options || {};
+    const rawLines = Array.isArray(textOrLines) ? textOrLines : String(textOrLines || '').split(/\r?\n/);
+    const skipWidgets = Boolean(opts.skipWidgets);
+    const stopBeforeLine = typeof opts.stopBeforeLine === 'number' ? Math.min(rawLines.length, opts.stopBeforeLine) : rawLines.length;
+    let overrides = null;
+    if (opts.overrides instanceof Map) {
+      overrides = opts.overrides;
+    } else if (opts.overrides && typeof opts.overrides === 'object') {
+      overrides = new Map(Object.entries(opts.overrides));
+    }
+
     const vars = new Map();
     const userFuncs = new Map();
     const sliderMeta = new Map();
     const fxRates = Object.assign({}, U.DEFAULT_FX);
     const widgets = [];
     const results = [];
-    const executedAssigns = []; // 保存已执行赋值行 AST，供 sweep 精确链式重放
+    const overriddenVars = new Set();
 
     let lastQty = null;
     let sectionValues = [];
 
-    function replayForSweep(scanVar, newXQty, targetAst) {
-      const simVars = new Map(vars);
-      simVars.set(scanVar, newXQty);
+    function replayForSweep(scanVar, newXQty, targetAst, sweepLineIdx) {
+      const simOverrides = new Map();
+      simOverrides.set(scanVar, newXQty);
+      const sim = evaluateDocument(rawLines, {
+        overrides: simOverrides,
+        skipWidgets: true,
+        stopBeforeLine: typeof sweepLineIdx === 'number' ? sweepLineIdx : rawLines.length,
+      });
+      if (!sim.overriddenVars.has(scanVar)) {
+        sim.vars.set(scanVar, newXQty);
+      }
       const simEnv = {
-        vars: simVars,
-        userFuncs,
-        sliderMeta,
-        fxRates,
+        vars: sim.vars,
+        userFuncs: sim.userFuncs,
+        sliderMeta: sim.sliderMeta,
+        fxRates: sim.fxRates,
         widgets: [],
-        lastQty: null,
-        sectionValues: [],
-        lineIndex: -1,
+        lastQty: sim.lastQty,
+        sectionValues: sim.sectionValues,
+        lineIndex: typeof sweepLineIdx === 'number' ? sweepLineIdx : -1,
         lineSource: '',
+        skipWidgets: true,
         replayForSweep: () => null,
       };
-      // 按文档顺序重放位于 scanVar 之后的赋值行
-      let seenScanVar = false;
-      for (const item of executedAssigns) {
-        if (item.varName === scanVar) {
-          seenScanVar = true;
-          continue;
-        }
-        if (seenScanVar) {
-          try {
-            const q = evalAst(item.ast, simEnv);
-            if (q && q.kind === 'qty') {
-              simVars.set(item.varName, q);
-            }
-          } catch (_) {
-            // 某些极值点可能除零，安全跳过
-          }
-        }
-      }
       try {
-        return evalAst(targetAst, simEnv);
+        const q = evalAst(targetAst, simEnv);
+        if (!q || q.kind !== 'qty' || !Number.isFinite(q.value)) return null;
+        return q;
       } catch (_) {
         return null;
       }
     }
 
-    for (let idx = 0; idx < rawLines.length; idx++) {
+    for (let idx = 0; idx < stopBeforeLine; idx++) {
       const raw = rawLines[idx];
       const trimmed = raw.trim();
 
@@ -1225,8 +1376,12 @@
         sectionValues,
         lineIndex: idx,
         lineSource: raw,
+        skipWidgets,
         replayForSweep,
       };
+
+      let isAssign = false;
+      let varName = null;
 
       try {
         // 1. 检查函数定义 f(x) = ...
@@ -1250,9 +1405,7 @@
 
         // 2. 检查赋值行（含可能的滑块语法）
         const assignMatch = ASSIGN_REGEX.exec(trimmed);
-        let varName = null;
         let rhs = trimmed;
-        let isAssign = false;
 
         if (assignMatch) {
           const candidateName = assignMatch[1].trim();
@@ -1285,7 +1438,18 @@
           }
 
           let curQty;
-          if (prefixExpr) {
+          if (varName && overrides && overrides.has(varName)) {
+            const ov = overrides.get(varName);
+            if (!U.sameDim(ov.dim, minQty.dim)) {
+              throw new Error('试算覆写值与滑块单位不一致');
+            }
+            curQty = makeQty(ov.value, ov.dim, {
+              displayUnit: ov.displayUnit || minQty.displayUnit || maxQty.displayUnit || null,
+              isPercent: ov.isPercent || minQty.isPercent,
+              suffixTag: ov.suffixTag || minQty.suffixTag,
+            });
+            overriddenVars.add(varName);
+          } else if (prefixExpr) {
             curQty = evalAst(parseExpression(prefixExpr, vars, fxRates), env);
             if (!U.sameDim(curQty.dim, minQty.dim)) {
               throw new Error('滑块当前值与范围单位不一致');
@@ -1315,9 +1479,11 @@
           };
 
           if (varName) {
+            if (Object.prototype.hasOwnProperty.call(fxRates, varName.toUpperCase()) && U.sameDim(curQty.dim, U.D.CURRENCY)) {
+              fxRates[varName.toUpperCase()] = curQty.value;
+            }
             vars.set(varName, curQty);
             sliderMeta.set(varName, sliderInfo);
-            executedAssigns.push({ varName, ast: { type: 'QTY_LIT', qty: curQty } });
           }
 
           lastQty = curQty;
@@ -1334,13 +1500,18 @@
         }
 
         // 3. 普通表达式或赋值求值
-        const ast = parseExpression(rhs, vars, fxRates);
-        if (!ast) {
-          results.push({ lineIndex: idx, kind: 'blank', formatted: '' });
-          continue;
+        let q;
+        if (isAssign && varName && overrides && overrides.has(varName)) {
+          q = overrides.get(varName);
+          overriddenVars.add(varName);
+        } else {
+          const ast = parseExpression(rhs, vars, fxRates);
+          if (!ast) {
+            results.push({ lineIndex: idx, kind: 'blank', formatted: '' });
+            continue;
+          }
+          q = evalAst(ast, env);
         }
-
-        const q = evalAst(ast, env);
 
         // 检查是否动态覆盖汇率（例如 USD = 7.15 CNY）
         if (isAssign && varName && Object.prototype.hasOwnProperty.call(fxRates, varName.toUpperCase()) && q.kind === 'qty' && U.sameDim(q.dim, U.D.CURRENCY)) {
@@ -1349,7 +1520,6 @@
 
         if (isAssign && varName && q.kind === 'qty') {
           vars.set(varName, q);
-          executedAssigns.push({ varName, ast });
         }
 
         if (q.kind === 'qty') {
@@ -1377,6 +1547,10 @@
         if (!/[=：+\-*/^%()[\]]/.test(trimmed)) {
           results.push({ lineIndex: idx, kind: 'prose', formatted: '' });
         } else {
+          if (isAssign && varName) {
+            vars.delete(varName);
+          }
+          lastQty = null;
           results.push({
             lineIndex: idx,
             kind: 'error',
@@ -1390,10 +1564,131 @@
     return {
       lines: results,
       vars,
+      userFuncs,
+      sliderMeta,
       widgets,
       fxRates,
+      lastQty,
+      sectionValues,
+      overriddenVars,
       errorCount: results.filter((r) => r.kind === 'error').length,
       varCount: vars.size,
+    };
+  }
+
+  /**
+   * 无副作用试算入口：基于同一套文档顺序求值核心覆写指定变量并跳过图表渲染
+   */
+  function simulateDocument(text, overrides, options) {
+    return evaluateDocument(text, Object.assign({}, options || {}, {
+      overrides,
+      skipWidgets: true,
+    }));
+  }
+
+  /**
+   * 为 A/B 锁定对照生成「参数无关」的文档结构指纹：
+   * 拖动滑块或微调纯常数赋值行时指纹保持不变；一旦改动公式表达式、滑块区间或增删行，指纹立即变化。
+   */
+  function buildAbStructureSignature(text, evalRes) {
+    const rawLines = String(text || '').split(/\r?\n/);
+    if (!evalRes || !Array.isArray(evalRes.lines)) return '';
+    const tokens = [];
+    for (let i = 0; i < rawLines.length; i++) {
+      const r = evalRes.lines[i];
+      const raw = rawLines[i] || '';
+      const code = raw.replace(/\/\/.*$/, '').trim();
+      if (!r) {
+        tokens.push(`raw:${code}`);
+        continue;
+      }
+      if (r.kind === 'blank' || r.kind === 'comment' || r.kind === 'prose') {
+        tokens.push(r.kind);
+        continue;
+      }
+      if (r.kind === 'heading') {
+        tokens.push(`heading:${code}`);
+        continue;
+      }
+      if (r.kind === 'slider') {
+        const brIdx = code.indexOf('[');
+        const rangePart = brIdx >= 0 ? code.slice(brIdx).replace(/\s+/g, '') : '';
+        tokens.push(`slider:${r.varName || ''}:${rangePart}`);
+        continue;
+      }
+      if (r.kind === 'value' && r.scrubbable) {
+        tokens.push(`const:${r.varName || ''}:${r.scrubbable.prefix || ''}:${r.scrubbable.suffix || ''}`);
+        continue;
+      }
+      tokens.push(`${r.kind}:${code.replace(/\s+/g, ' ')}`);
+    }
+    return tokens.join('\n');
+  }
+
+  /**
+   * 计算当前文档与基准 A 的带量纲逐行差值。
+   * 公式或行结构变更时返回 status: 'stale'，避免按行号错配。
+   */
+  function computeAbDiff(baseText, baseEval, curText, curEval) {
+    if (!baseEval || !curEval) {
+      return { status: 'none', changedCount: 0, deltas: new Map() };
+    }
+    const baseSig = buildAbStructureSignature(baseText, baseEval);
+    const curSig = buildAbStructureSignature(curText, curEval);
+    if (baseSig !== curSig) {
+      return { status: 'stale', changedCount: 0, deltas: new Map() };
+    }
+
+    const deltas = new Map();
+    const len = Math.min(baseEval.lines.length, curEval.lines.length);
+    for (let i = 0; i < len; i++) {
+      const bLine = baseEval.lines[i];
+      const cLine = curEval.lines[i];
+      if (!bLine || !cLine) continue;
+      const bOk = (bLine.kind === 'value' || bLine.kind === 'slider') && bLine.qty && bLine.qty.kind === 'qty' && Number.isFinite(bLine.qty.value);
+      const cOk = (cLine.kind === 'value' || cLine.kind === 'slider') && cLine.qty && cLine.qty.kind === 'qty' && Number.isFinite(cLine.qty.value);
+      if (!bOk || !cOk) continue;
+      if (!U.sameDim(bLine.qty.dim, cLine.qty.dim)) continue;
+
+      const rawDelta = cLine.qty.value - bLine.qty.value;
+      const eps = Math.max(1e-12, Math.abs(bLine.qty.value) * 1e-9);
+      if (Math.abs(rawDelta) <= eps) continue;
+
+      const isPctLine = Boolean(cLine.qty.isPercent || bLine.qty.isPercent);
+      const absQty = makeQty(Math.abs(rawDelta), cLine.qty.dim, {
+        displayUnit: cLine.qty.displayUnit || bLine.qty.displayUnit || null,
+        isPercent: isPctLine,
+        suffixTag: cLine.qty.suffixTag || bLine.qty.suffixTag || null,
+      });
+      const sign = rawDelta > 0 ? '+' : '-';
+      const deltaStr = `${sign}${U.formatQuantity(absQty, curEval.fxRates)}`;
+
+      let pctText = '';
+      if (!isPctLine && Math.abs(bLine.qty.value) > 1e-12) {
+        const pct = (rawDelta / Math.abs(bLine.qty.value)) * 100;
+        const absPct = Math.abs(pct);
+        if (absPct >= 0.05) {
+          const decimals = absPct >= 100 ? 0 : 1;
+          pctText = `(${sign}${U.formatNumber(absPct, decimals)}%)`;
+        }
+      }
+
+      deltas.set(i, {
+        lineIndex: i,
+        direction: rawDelta > 0 ? 'up' : 'down',
+        rawDelta,
+        deltaStr,
+        pctText,
+        text: pctText ? `${deltaStr} ${pctText}` : deltaStr,
+        baseFormatted: bLine.formatted,
+        curFormatted: cLine.formatted,
+      });
+    }
+
+    return {
+      status: 'active',
+      changedCount: deltas.size,
+      deltas,
     };
   }
 
@@ -1483,6 +1778,9 @@
     tokenize,
     parseExpression,
     evaluateDocument,
+    simulateDocument,
+    buildAbStructureSignature,
+    computeAbDiff,
     updateSliderLineText,
     updateScrubLineText,
     exportToMarkdown,

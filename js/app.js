@@ -43,8 +43,11 @@
   let mobileRedrawers = [];
   let toastTimer = null;
   let idbSaveTimer = null;
+  let saveSeq = 0;
   let widgetsForcedHidden = false;
   let lastMobileDocSig = '';
+  const abBaselines = new Map();
+  let currentAbDiff = { status: 'none', changedCount: 0, deltas: new Map() };
 
   function isMobileViewport() {
     return window.matchMedia('(max-width: 820px)').matches;
@@ -91,27 +94,78 @@
     return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
   }
 
-  function updateSaveStatus(label) {
+  function updateSaveStatus(drawerLabel, sidebarLabel, tone) {
+    const mode = tone || 'normal';
     if (el.saveStatusLine) {
-      el.saveStatusLine.textContent = label || `已双保险保存至本机（${formatClockTime()}）`;
+      el.saveStatusLine.textContent = drawerLabel;
+      el.saveStatusLine.classList.toggle('is-warn', mode === 'warn');
+      el.saveStatusLine.classList.toggle('is-err', mode === 'err');
+    }
+    if (el.sidebarSaveNote) {
+      el.sidebarSaveNote.textContent = sidebarLabel || drawerLabel;
+      el.sidebarSaveNote.classList.toggle('is-warn', mode === 'warn');
+      el.sidebarSaveNote.classList.toggle('is-err', mode === 'err');
     }
   }
 
   function saveState(immediateIdb) {
+    let lsOk = false;
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-    } catch (_) {}
-    updateSaveStatus(`已双保险保存至本机（${formatClockTime()}）`);
+      lsOk = true;
+    } catch (_) {
+      lsOk = false;
+    }
 
-    if (Store && Store.saveStateBackup) {
-      clearTimeout(idbSaveTimer);
-      if (immediateIdb) {
-        Store.saveStateBackup(state).catch(() => {});
+    const seq = ++saveSeq;
+    const nowStr = formatClockTime();
+    const hasIdb = Boolean(Store && Store.saveStateBackup && typeof indexedDB !== 'undefined');
+
+    if (!hasIdb) {
+      if (lsOk) {
+        updateSaveStatus(`仅主存已保存（当前环境无 IndexedDB，${nowStr}）`, `仅主存已保存（${nowStr}）`, 'warn');
       } else {
-        idbSaveTimer = setTimeout(() => {
-          Store.saveStateBackup(state).catch(() => {});
-        }, 350);
+        updateSaveStatus('本机写入受限，当前仅在内存中，请立即导出 JSON 文件', '存储受限，仅在内存中', 'err');
       }
+      return;
+    }
+
+    if (lsOk) {
+      updateSaveStatus(`主存已保存，双存同步中（${nowStr}）`, '主存已保存，双存同步中', 'normal');
+    } else {
+      updateSaveStatus(`主存写入受限，正在尝试 IndexedDB 备份（${nowStr}）`, '主存受限，正在写入备份', 'warn');
+    }
+
+    const runIdb = () => {
+      Store.saveStateBackup(state)
+        .then((idbOk) => {
+          if (seq !== saveSeq) return;
+          const doneStr = formatClockTime();
+          if (lsOk && idbOk) {
+            updateSaveStatus(`已双保险保存至本机（${doneStr}）`, `已双保险保存（${doneStr}）`, 'normal');
+          } else if (lsOk && !idbOk) {
+            updateSaveStatus('仅主存已保存（IndexedDB 写入失败，建议定期导出）', '仅主存已保存（备份失败）', 'warn');
+          } else if (!lsOk && idbOk) {
+            updateSaveStatus('仅 IndexedDB 已保存（主存受限，建议导出备份）', '仅 IndexedDB 已保存', 'warn');
+          } else {
+            updateSaveStatus('本机写入受限，当前仅在内存中，请立即导出 JSON 文件', '写入受限，仅在内存中', 'err');
+          }
+        })
+        .catch(() => {
+          if (seq !== saveSeq) return;
+          if (lsOk) {
+            updateSaveStatus('仅主存已保存（IndexedDB 写入异常，建议定期导出）', '仅主存已保存（备份异常）', 'warn');
+          } else {
+            updateSaveStatus('本机写入受限，当前仅在内存中，请立即导出 JSON 文件', '写入受限，仅在内存中', 'err');
+          }
+        });
+    };
+
+    clearTimeout(idbSaveTimer);
+    if (immediateIdb) {
+      runIdb();
+    } else {
+      idbSaveTimer = setTimeout(runIdb, 350);
     }
   }
 
@@ -134,6 +188,7 @@
 
     // 手机顶栏专属
     mobileModeSeg: document.getElementById('mobile-mode-seg'),
+    btnAbMobile: document.getElementById('btn-ab-mobile'),
     btnSaveMobile: document.getElementById('btn-save-mobile'),
     btnToolsMobile: document.getElementById('btn-tools-mobile'),
 
@@ -144,10 +199,20 @@
     btnExportJson: document.getElementById('btn-export-json'),
     btnImportJson: document.getElementById('btn-import-json'),
     fileImport: document.getElementById('file-import-json'),
+    btnAbLock: document.getElementById('btn-ab-lock'),
+    btnAbLockLabel: document.getElementById('btn-ab-lock-label'),
     btnToggleWidgets: document.getElementById('btn-toggle-widgets'),
     btnLanQr: document.getElementById('btn-lan-qr'),
     btnHelp: document.getElementById('btn-help'),
     btnTheme: document.getElementById('btn-theme'),
+    sidebarSaveNote: document.getElementById('sidebar-save-note'),
+
+    // A/B 锁定对照栏
+    abCompareBar: document.getElementById('ab-compare-bar'),
+    abBarStatus: document.getElementById('ab-bar-status'),
+    btnAbRelock: document.getElementById('btn-ab-relock'),
+    btnAbRestore: document.getElementById('btn-ab-restore'),
+    btnAbExit: document.getElementById('btn-ab-exit'),
 
     // 手机交互操控页与钉选图表
     mobilePinnedDock: document.getElementById('mobile-pinned-dock'),
@@ -411,6 +476,7 @@
           return;
         }
         const idx = state.pages.findIndex((p) => p.id === page.id);
+        abBaselines.delete(page.id);
         state.pages.splice(idx, 1);
         if (state.activeId === page.id) {
           state.activeId = state.pages[Math.max(0, idx - 1)].id;
@@ -561,6 +627,122 @@
     el.resultsColumn.style.minHeight = `${targetH}px`;
   }
 
+  // ==================== 一键锁定 A/B 实时对照 ====================
+  function getActiveBaseline() {
+    const page = getActivePage();
+    return page ? (abBaselines.get(page.id) || null) : null;
+  }
+
+  function updateAbCompareState(pageText, evalRes) {
+    const base = getActiveBaseline();
+    if (!base || !evalRes) {
+      currentAbDiff = { status: 'none', changedCount: 0, deltas: new Map() };
+    } else {
+      currentAbDiff = E.computeAbDiff(base.text, base.evalRes, pageText, evalRes);
+    }
+
+    const isLocked = Boolean(base);
+    const isStale = currentAbDiff.status === 'stale';
+    el.shell.classList.toggle('has-ab-active', isLocked && !isStale && currentAbDiff.changedCount > 0);
+
+    if (el.btnAbLock) {
+      el.btnAbLock.classList.toggle('is-active-toggle', isLocked);
+      el.btnAbLock.title = isLocked ? '结束当前方案 A/B 对照' : '锁定当前方案 A，拖动参数实时对照差值';
+    }
+    if (el.btnAbLockLabel) {
+      el.btnAbLockLabel.textContent = isLocked ? '方案对照中' : '锁定方案 A';
+    }
+    if (el.btnAbMobile) {
+      el.btnAbMobile.classList.toggle('is-active-toggle', isLocked);
+      el.btnAbMobile.setAttribute('aria-label', isLocked ? '方案对照中，点击结束对比' : '锁定方案 A');
+    }
+
+    if (!el.abCompareBar) return;
+    el.abCompareBar.hidden = !isLocked;
+    if (!isLocked) return;
+
+    el.abCompareBar.classList.toggle('is-stale', isStale);
+    if (el.btnAbRelock) el.btnAbRelock.hidden = !isStale;
+
+    if (isStale) {
+      el.abBarStatus.textContent = '公式或行结构已变，请重新锁定基准 A';
+    } else if (currentAbDiff.changedCount > 0) {
+      el.abBarStatus.textContent = `对比基准 A（已有 ${currentAbDiff.changedCount} 项数值变化）`;
+    } else {
+      el.abBarStatus.textContent = '已锁定基准 A，拖动滑块或调整常数即可实时对照';
+    }
+  }
+
+  function refreshAbViewsOnly() {
+    if (!lastEval) return;
+    const page = getActivePage();
+    updateAbCompareState(page.content, lastEval);
+    if (!isMobileViewport()) {
+      renderResultsColumn(lastEval, -1);
+      syncLineHeights();
+      requestAnimationFrame(syncLineHeights);
+    } else if (mobileMode === 'live') {
+      lastMobileDocSig = '';
+      renderMobileLiveSheet(lastEval, -1);
+    }
+  }
+
+  function lockCurrentAsBaseline(isRelock) {
+    const page = getActivePage();
+    const evalRes = lastEval || E.evaluateDocument(page.content);
+    abBaselines.set(page.id, {
+      text: page.content,
+      evalRes,
+      lockedAt: formatClockTime(),
+    });
+    refreshAbViewsOnly();
+    showToast(isRelock ? '已按当前公式重新锁定基准 A' : '已锁定当前方案为基准 A，拖动参数即可实时对照');
+  }
+
+  function restoreBaselineA() {
+    const base = getActiveBaseline();
+    if (!base) return;
+    el.editor.value = base.text;
+    lastMobileDocSig = '';
+    handleEditorInput(false);
+    showToast('已恢复到基准方案 A');
+  }
+
+  function exitAbComparison() {
+    const page = getActivePage();
+    if (!abBaselines.has(page.id)) return;
+    abBaselines.delete(page.id);
+    refreshAbViewsOnly();
+    showToast('已结束方案 A/B 对照');
+  }
+
+  function toggleAbLockAction() {
+    const base = getActiveBaseline();
+    if (!base) {
+      lockCurrentAsBaseline(false);
+    } else if (currentAbDiff.status === 'stale') {
+      lockCurrentAsBaseline(true);
+    } else {
+      exitAbComparison();
+    }
+  }
+
+  function applyDeltaBadge(badgeEl, delta, compact) {
+    if (!badgeEl) return;
+    if (!delta) {
+      badgeEl.hidden = true;
+      badgeEl.textContent = '';
+      badgeEl.classList.remove('is-up', 'is-down');
+      badgeEl.removeAttribute('title');
+      return;
+    }
+    badgeEl.hidden = false;
+    badgeEl.textContent = compact ? delta.deltaStr : delta.text;
+    badgeEl.classList.toggle('is-up', delta.direction === 'up');
+    badgeEl.classList.toggle('is-down', delta.direction === 'down');
+    badgeEl.title = `基准 A：${delta.baseFormatted}（变化 ${delta.text}）`;
+  }
+
   // ==================== 桌面右侧结果列与滑块 ====================
   function renderResultsColumn(evalRes, preserveSliderLine) {
     const lines = evalRes.lines;
@@ -573,6 +755,9 @@
         if (i === preserveSliderLine) {
           const valSpan = rowEl.querySelector('.slider-val');
           if (valSpan) valSpan.textContent = r.formatted;
+          const delta = currentAbDiff.status === 'active' ? currentAbDiff.deltas.get(r.lineIndex) : null;
+          const deltaSpan = rowEl.querySelector('.ab-delta');
+          applyDeltaBadge(deltaSpan, delta, true);
           continue;
         }
         populateResultRow(rowEl, r);
@@ -618,6 +803,8 @@
       return;
     }
 
+    const delta = currentAbDiff.status === 'active' ? currentAbDiff.deltas.get(r.lineIndex) : null;
+
     if (r.kind === 'slider' && r.slider) {
       rowEl.classList.add('is-slider-row');
       const sl = r.slider;
@@ -659,12 +846,19 @@
       valBtn.className = 'slider-val';
       valBtn.textContent = r.formatted;
       valBtn.title = '点击复制当前值';
-      valBtn.addEventListener('click', () => copyText(r.formatted));
+      valBtn.addEventListener('click', () => copyText(valBtn.textContent));
 
-      box.append(input, valBtn);
+      const deltaSpan = document.createElement('span');
+      deltaSpan.className = 'ab-delta';
+      applyDeltaBadge(deltaSpan, delta, true);
+
+      box.append(input, valBtn, deltaSpan);
       rowEl.appendChild(box);
       return;
     }
+
+    const wrap = document.createElement('div');
+    wrap.className = 'result-val-wrap';
 
     const btn = document.createElement('button');
     btn.type = 'button';
@@ -680,7 +874,14 @@
       btn.addEventListener('click', () => copyText(r.formatted));
     }
 
-    rowEl.appendChild(btn);
+    wrap.appendChild(btn);
+    if (delta) {
+      const deltaSpan = document.createElement('span');
+      deltaSpan.className = 'ab-delta';
+      applyDeltaBadge(deltaSpan, delta, false);
+      wrap.appendChild(deltaSpan);
+    }
+    rowEl.appendChild(wrap);
   }
 
   // ==================== 手机专属「交互操控页」与同屏钉选图表 ====================
@@ -740,14 +941,23 @@
     for (const w of evalRes.widgets) widgetByLine.set(w.lineIndex, w);
 
     const sig = buildMobileDocSignature(evalRes);
-    // 正在拖动某条滑块时，原地刷新全部数值与图表，绝不销毁正在触摸的滑块 DOM
+    // 正在拖动某条滑块时，原地刷新全部数值、差值与图表，绝不销毁正在触摸的滑块 DOM
     if (preserveSliderLine >= 0 && sig === lastMobileDocSig && el.mobileLiveList.children.length > 0) {
       evalRes.lines.forEach((r) => {
         const node = el.mobileLiveList.querySelector(`[data-mline="${r.lineIndex}"]`);
         if (!node) return;
+        const delta = currentAbDiff.status === 'active' ? currentAbDiff.deltas.get(r.lineIndex) : null;
         if (r.kind === 'slider' && r.slider) {
           const valEl = node.querySelector('.m-big-val');
           if (valEl) valEl.textContent = r.formatted;
+          const deltaRow = node.querySelector('.m-slider-delta-row');
+          if (deltaRow) {
+            deltaRow.hidden = !delta;
+            const hintEl = deltaRow.querySelector('.m-base-hint');
+            const badgeEl = deltaRow.querySelector('.ab-delta');
+            if (hintEl) hintEl.textContent = delta ? `基准 A：${delta.baseFormatted}` : '';
+            applyDeltaBadge(badgeEl, delta, false);
+          }
           if (r.lineIndex !== preserveSliderLine) {
             const rangeEl = node.querySelector('.m-range');
             if (rangeEl) {
@@ -762,6 +972,8 @@
         } else if (r.kind === 'value') {
           const valBtn = node.querySelector('.m-result-pill');
           if (valBtn) valBtn.textContent = r.formatted;
+          const badgeEl = node.querySelector('.m-val-delta');
+          applyDeltaBadge(badgeEl, delta, false);
         } else if (r.kind === 'widget') {
           const w = widgetByLine.get(r.lineIndex);
           const slot = node.querySelector('.m-widget-slot');
@@ -919,7 +1131,19 @@
         const suffix = sl.unitSuffix || '';
         bounds.innerHTML = `<span>${escapeHtml(U.formatNumber(minD, 3))}${escapeHtml(suffix)}</span><span>${escapeHtml(U.formatNumber(maxD, 3))}${escapeHtml(suffix)}</span>`;
 
-        row.append(top, range, bounds);
+        const delta = currentAbDiff.status === 'active' ? currentAbDiff.deltas.get(r.lineIndex) : null;
+        const deltaRow = document.createElement('div');
+        deltaRow.className = 'm-slider-delta-row';
+        deltaRow.hidden = !delta;
+        const baseHint = document.createElement('span');
+        baseHint.className = 'm-base-hint';
+        baseHint.textContent = delta ? `基准 A：${delta.baseFormatted}` : '';
+        const deltaBadge = document.createElement('span');
+        deltaBadge.className = 'ab-delta';
+        applyDeltaBadge(deltaBadge, delta, false);
+        deltaRow.append(baseHint, deltaBadge);
+
+        row.append(top, deltaRow, range, bounds);
         frag.appendChild(row);
         return;
       }
@@ -973,6 +1197,9 @@
         const right = document.createElement('div');
         right.className = 'm-value-right';
 
+        const controls = document.createElement('div');
+        controls.className = 'm-value-controls';
+
         if (r.scrubbable) {
           const btnDec = document.createElement('button');
           btnDec.type = 'button';
@@ -994,16 +1221,22 @@
           btnInc.setAttribute('aria-label', '增大数值');
           btnInc.addEventListener('click', () => stepScrubConstant(r.lineIndex, r.scrubbable, 1));
 
-          right.append(btnDec, valBtn, btnInc);
+          controls.append(btnDec, valBtn, btnInc);
         } else {
           const valBtn = document.createElement('button');
           valBtn.type = 'button';
           valBtn.className = 'm-result-pill';
           valBtn.textContent = r.formatted;
           valBtn.addEventListener('click', () => copyText(valBtn.textContent));
-          right.appendChild(valBtn);
+          controls.appendChild(valBtn);
         }
 
+        const delta = currentAbDiff.status === 'active' ? currentAbDiff.deltas.get(r.lineIndex) : null;
+        const deltaBadge = document.createElement('span');
+        deltaBadge.className = 'ab-delta m-val-delta';
+        applyDeltaBadge(deltaBadge, delta, false);
+
+        right.append(controls, deltaBadge);
         row.append(left, right);
         frag.appendChild(row);
       }
@@ -1158,6 +1391,7 @@
 
     const evalRes = E.evaluateDocument(page.content);
     lastEval = evalRes;
+    updateAbCompareState(page.content, evalRes);
 
     const wCount = evalRes.widgets.length;
     const hasWidgets = wCount > 0 && !widgetsForcedHidden;
@@ -1348,6 +1582,11 @@
       btn.addEventListener('click', () => setMobileMode(btn.getAttribute('data-mmode')));
     });
   }
+  if (el.btnAbLock) el.btnAbLock.addEventListener('click', toggleAbLockAction);
+  if (el.btnAbMobile) el.btnAbMobile.addEventListener('click', toggleAbLockAction);
+  if (el.btnAbRelock) el.btnAbRelock.addEventListener('click', () => lockCurrentAsBaseline(true));
+  if (el.btnAbRestore) el.btnAbRestore.addEventListener('click', restoreBaselineA);
+  if (el.btnAbExit) el.btnAbExit.addEventListener('click', exitAbComparison);
   if (el.btnSaveMobile) el.btnSaveMobile.addEventListener('click', createManualSnapshot);
   if (el.btnLiveSnap) el.btnLiveSnap.addEventListener('click', createManualSnapshot);
   if (el.btnSnapNow) el.btnSnapNow.addEventListener('click', createManualSnapshot);
@@ -1399,6 +1638,7 @@
     state.activeId = T.DEFAULT_PAGES[0].id;
     widgetsForcedHidden = false;
     pinnedWidgetLine = -1;
+    abBaselines.clear();
     saveState(true);
     closeMobileSidebar();
     loadActivePage();
@@ -1437,6 +1677,7 @@
         state.pages = data.pages;
         state.activeId = data.pages[0].id;
         pinnedWidgetLine = -1;
+        abBaselines.clear();
         saveState(true);
         loadActivePage();
         el.helpDrawer.classList.remove('is-open');
